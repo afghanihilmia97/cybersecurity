@@ -35,11 +35,24 @@ def raise_alert(
         "SELECT 1 FROM alerts WHERE dedup_key=? AND acknowledged=0", (dedup_key,)
     ).fetchone():
         return False
-    connection.execute(
+    cursor = connection.execute(
         "INSERT INTO alerts(category,severity,title,message,dedup_key) VALUES(?,?,?,?,?)",
         (category, severity, title, message, dedup_key),
     )
+    alert_id = cursor.lastrowid
     publish_event("alert", title, severity=severity, detail=message[:200])
+    try:
+        from backend.soar_mitre import evaluate_soar_playbooks
+        evaluate_soar_playbooks(
+            connection,
+            alert_id=alert_id,
+            category=category,
+            severity=severity,
+            title=title,
+            message=message,
+        )
+    except Exception:
+        pass
     cfg = _notification_config(connection)
     enabled = cfg.get("notifications_enabled", "true").lower() not in {"false", "0", "no"}
     min_level = cfg.get("notify_min_severity") or os.getenv("AI_SECURITY_NOTIFY_MIN", "Medium")

@@ -235,6 +235,89 @@ export interface AuditLogEntry {
   created_at: string;
 }
 
+export interface MitreMatrixReport {
+  tactics_count: number;
+  matrix: Array<{
+    tactic: string;
+    techniques: Array<{
+      technique_id: string;
+      technique: string;
+      count: number;
+      high: number;
+    }>;
+  }>;
+}
+
+export interface ComplianceScorecard {
+  overall_score: number;
+  nist_csf_2: Array<{
+    function: string;
+    score: number;
+    detail: string;
+  }>;
+}
+
+export interface CanaryStatus {
+  total: number;
+  tampered: number;
+  files: Array<{ id?: number; file_path: string; status: string }>;
+}
+
+export interface HoneypotStatus {
+  running: boolean;
+  port: number;
+  hit_count: number;
+  recent_hits: Array<{ ip: string; remote_port: number; honeypot_port: number; timestamp: string }>;
+}
+
+export interface WindowsEventsReport {
+  supported: boolean;
+  events: Array<{ event_id: number; label: string; severity: string; message: string }>;
+  note: string | null;
+}
+
+export interface DnsCacheReport {
+  total_domains: number;
+  flagged: Array<{ domain: string; severity: string; reason: string }>;
+  domains: string[];
+}
+
+export interface UsbGuardReport {
+  total: number;
+  untrusted_count: number;
+  devices: Array<{ instance_id: string; name: string; manufacturer: string; trusted: boolean }>;
+}
+
+export interface SuspiciousProcessReport {
+  count: number;
+  processes: Array<{ pid: number; process: string; parent: string; exe: string; severity: string; reason: string }>;
+}
+
+export interface WebsiteDiffReport {
+  has_diff: boolean;
+  message?: string;
+  score_delta?: number;
+  vulnerability_delta?: number;
+  latency_delta_ms?: number | null;
+  status_changed?: boolean;
+}
+
+export interface TyposquatReport {
+  domain: string;
+  checked: number;
+  live_lookalikes: Array<{ domain: string; ips: string[] }>;
+}
+
+export interface TechCveReport {
+  domain: string;
+  technologies: Array<{
+    name: string;
+    ecosystem: string;
+    version: string;
+    cves: Array<{ id: string; summary: string }>;
+  }>;
+}
+
 export interface Device {
   id: number;
   ip: string | null;
@@ -367,6 +450,9 @@ export interface AppSettings {
   notifications_enabled: string;
   port_scan_enabled: string;
   weekly_digest_enabled: string;
+  soar_auto_incident_high: string;
+  soar_auto_firewall_c2: string;
+  telegram_bot_enabled: string;
   cloud_sync_enabled: string;
   cloud_device_sharing: string;
   cloud_configured: boolean;
@@ -509,6 +595,10 @@ export function incidentExportUrl(id: number): string {
 
 export function eventsStreamUrl(): string {
   return `${API_BASE}/api/events/stream${authQuerySuffix("?")}`;
+}
+
+export function siemReportUrl(format: "sarif" | "cef"): string {
+  return `${API_BASE}/api/reports/siem.${format}${authQuerySuffix("?")}`;
 }
 
 export const sendWeeklyDigest = () =>
@@ -720,3 +810,28 @@ export const createUser = (username: string, password: string, role: "admin" | "
 export const deleteUser = (id: number) =>
   request<{ ok: boolean }>(`/api/auth/users/${id}`, { method: "DELETE" });
 export const getAuditLogs = () => request<AuditLogEntry[]>("/api/audit-logs");
+export const verifyAuditLogs = () =>
+  request<{ valid: boolean; checked_entries: number; broken_ids: number[] }>("/api/audit-logs/verify");
+
+export const getMitreMatrix = () => request<MitreMatrixReport>("/api/mitre/matrix");
+export const getComplianceScorecard = () => request<ComplianceScorecard>("/api/compliance/scorecard");
+
+export const deployCanary = () => request<{ files: Array<{ file_path: string; status: string }> }>("/api/defense/canary/deploy", { method: "POST" });
+export const checkCanary = () => request<CanaryStatus>("/api/defense/canary/check");
+export const getHoneypot = () => request<HoneypotStatus>("/api/defense/honeypot");
+export const startHoneypot = (port = 2323) =>
+  request<HoneypotStatus>(`/api/defense/honeypot/start?port=${port}`, { method: "POST" });
+export const stopHoneypot = () => request<HoneypotStatus>("/api/defense/honeypot/stop", { method: "POST" });
+export const getWindowsEvents = () => request<WindowsEventsReport>("/api/defense/events");
+export const getDnsCache = () => request<DnsCacheReport>("/api/defense/dns-cache");
+export const getUsbDevices = () => request<UsbGuardReport>("/api/defense/usb");
+export const trustUsbDevice = (instance_id: string, name: string, manufacturer: string) =>
+  request<{ ok: boolean }>("/api/defense/usb/trust", {
+    method: "POST",
+    body: JSON.stringify({ instance_id, name, manufacturer }),
+  });
+export const getSuspiciousProcesses = () => request<SuspiciousProcessReport>("/api/defense/processes");
+
+export const getWebsiteDiff = (id: number) => request<WebsiteDiffReport>(`/api/websites/${id}/diff`);
+export const getWebsiteTyposquat = (id: number) => request<TyposquatReport>(`/api/websites/${id}/typosquat`);
+export const getWebsiteCves = (id: number) => request<TechCveReport>(`/api/websites/${id}/cves`);

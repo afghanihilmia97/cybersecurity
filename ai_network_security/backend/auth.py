@@ -51,6 +51,11 @@ def get_session(connection: sqlite3.Connection, token: str | None) -> dict | Non
     return dict(row) if row else None
 
 
+def _compute_audit_hash(prev_hash: str, actor: str, action: str, target: str, detail: str) -> str:
+    payload = f"{prev_hash}|{actor}|{action}|{target}|{detail}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def record_audit(
     connection: sqlite3.Connection,
     actor: str,
@@ -58,7 +63,39 @@ def record_audit(
     target: str = "",
     detail: str = "",
 ) -> None:
+    last = connection.execute(
+        "SELECT entry_hash FROM audit_logs WHERE entry_hash IS NOT NULL ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    prev_hash = last["entry_hash"] if last and last["entry_hash"] else "GENESIS"
+    t = target[:200]
+    d = detail[:500]
+    entry_hash = _compute_audit_hash(prev_hash, actor, action, t, d)
     connection.execute(
-        "INSERT INTO audit_logs(actor,action,target,detail) VALUES(?,?,?,?)",
-        (actor, action, target[:200], detail[:500]),
+        "INSERT INTO audit_logs(actor,action,target,detail,prev_hash,entry_hash) VALUES(?,?,?,?,?,?)",
+        (actor, action, t, d, prev_hash, entry_hash),
     )
+
+
+def verify_audit_chain(connection: sqlite3.Connection) -> dict:
+    rows = connection.execute(
+        "SELECT id, actor, action, target, detail, prev_hash, entry_hash FROM audit_logs "
+        "WHERE entry_hash IS NOT NULL ORDER BY id ASC"
+    ).fetchall()
+    expected_prev = "GENESIS"
+    broken_ids: list[int] = []
+    for row in rows:
+        expected_hash = _compute_audit_hash(
+            expected_prev,
+            row["actor"] or "",
+            row["action"] or "",
+            row["target"] or "",
+            row["detail"] or "",
+        )
+        if row["prev_hash"] != expected_prev or row["entry_hash"] != expected_hash:
+            broken_ids.append(row["id"])
+        expected_prev = row["entry_hash"] or expected_prev
+    return {
+        "valid": len(broken_ids) == 0,
+        "checked_entries": len(rows),
+        "broken_ids": broken_ids,
+    }

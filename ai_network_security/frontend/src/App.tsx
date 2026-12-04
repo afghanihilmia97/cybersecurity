@@ -14,6 +14,9 @@ import {
   AutostartStatus,
   blockDevice,
   blockHostIp,
+  CanaryStatus,
+  checkCanary,
+  ComplianceScorecard,
   createBackup,
   createIncident,
   createRemediationPlan,
@@ -21,8 +24,10 @@ import {
   deleteDevice,
   deleteUser,
   deleteWebsite,
+  deployCanary,
   Device,
   DeviceHistoryEntry,
+  DnsCacheReport,
   DnsRecords,
   eventsStreamUrl,
   executiveReportUrl,
@@ -36,13 +41,17 @@ import {
   getAuditLogs,
   getAuthStatus,
   getAutostart,
+  getComplianceScorecard,
   getDeviceHistory,
   getDevices,
+  getDnsCache,
   getFirewallBlocks,
+  getHoneypot,
   getHostAudit,
   getHostConnections,
   getHostPorts,
   getIncidents,
+  getMitreMatrix,
   getNetworkHistory,
   getNodes,
   getOverview,
@@ -50,14 +59,21 @@ import {
   getRemediationPlans,
   getSettings,
   getStoredApiKey,
+  getSuspiciousProcesses,
   getThreatIntelStatus,
+  getUsbDevices,
   getUsers,
+  getWebsiteCves,
+  getWebsiteDiff,
   getWebsiteDns,
   getWebsiteFindings,
   getWebsiteFixBundle,
   getWebsiteHistory,
   getWebsites,
   getWebsiteSubdomains,
+  getWebsiteTyposquat,
+  getWindowsEvents,
+  HoneypotStatus,
   HostAuditReport,
   HostListeningPort,
   HostOutboundConnection,
@@ -66,6 +82,7 @@ import {
   LiveSocEvent,
   loginUser,
   logoutUser,
+  MitreMatrixReport,
   NetworkHistoryEntry,
   NodeInfo,
   Overview,
@@ -84,28 +101,39 @@ import {
   setSessionToken,
   setStoredApiKey,
   setupAdmin,
+  siemReportUrl,
+  startHoneypot,
+  stopHoneypot,
   SubdomainResult,
+  SuspiciousProcessReport,
   syncCloud,
+  TechCveReport,
   testNotifications,
   ThreatIntelStatus,
   triggerNetworkScan,
+  trustUsbDevice,
+  TyposquatReport,
   unblockDevice,
   unblockHostIp,
   updateDevice,
   updateIncident,
   updateSetting,
   updateWebsite,
+  UsbGuardReport,
   UserAccount,
+  verifyAuditLogs,
   verifyRemediationPlan,
   Website,
+  WebsiteDiffReport,
   WebsiteFinding,
   WebsiteFixBundle,
   websiteFixDownloadUrl,
   WebsiteScanHistoryEntry,
   WebshellScanResult,
+  WindowsEventsReport,
 } from "./services/api";
 
-type ViewId = "overview" | "network" | "devices" | "websites" | "alerts" | "settings";
+type ViewId = "overview" | "network" | "devices" | "websites" | "alerts" | "defense" | "settings";
 
 interface NavItem {
   id: ViewId;
@@ -119,7 +147,8 @@ const NAV_ITEMS: NavItem[] = [
   { id: "network", code: "JR", label: "Jaringan & Riwayat", group: "Jaringan" },
   { id: "devices", code: "PR", label: "Perangkat", group: "Jaringan" },
   { id: "websites", code: "WB", label: "Website & Temuan", group: "Website" },
-  { id: "alerts", code: "AL", label: "Peringatan", group: "Operasi" },
+  { id: "alerts", code: "AL", label: "Peringatan & Incident", group: "Operasi" },
+  { id: "defense", code: "DF", label: "Pertahanan & SOC", group: "Operasi" },
   { id: "settings", code: "LP", label: "Laporan & Pengaturan", group: "Operasi" },
 ];
 
@@ -264,6 +293,19 @@ export default function App() {
   const [newPassDraft, setNewPassDraft] = useState("");
   const [newRoleDraft, setNewRoleDraft] = useState<"admin" | "viewer">("viewer");
 
+  const [mitre, setMitre] = useState<MitreMatrixReport | null>(null);
+  const [compliance, setCompliance] = useState<ComplianceScorecard | null>(null);
+  const [canary, setCanary] = useState<CanaryStatus | null>(null);
+  const [honeypot, setHoneypot] = useState<HoneypotStatus | null>(null);
+  const [winEvents, setWinEvents] = useState<WindowsEventsReport | null>(null);
+  const [dnsCache, setDnsCache] = useState<DnsCacheReport | null>(null);
+  const [usbGuard, setUsbGuard] = useState<UsbGuardReport | null>(null);
+  const [suspProcs, setSuspProcs] = useState<SuspiciousProcessReport | null>(null);
+  const [siteDiff, setSiteDiff] = useState<WebsiteDiffReport | null>(null);
+  const [typosquat, setTyposquat] = useState<TyposquatReport | null>(null);
+  const [techCves, setTechCves] = useState<TechCveReport | null>(null);
+  const [brandLoading, setBrandLoading] = useState(false);
+
   const mobileMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const historyCloseBtnRef = useRef<HTMLButtonElement | null>(null);
 
@@ -375,6 +417,26 @@ export default function App() {
       if (view === "alerts") {
         setIncidents(await getIncidents());
       }
+      if (view === "defense") {
+        const [m, c, can, hp, ev, dns, usb, pr] = await Promise.all([
+          getMitreMatrix(),
+          getComplianceScorecard(),
+          checkCanary(),
+          getHoneypot(),
+          getWindowsEvents(),
+          getDnsCache(),
+          getUsbDevices(),
+          getSuspiciousProcesses(),
+        ]);
+        setMitre(m);
+        setCompliance(c);
+        setCanary(can);
+        setHoneypot(hp);
+        setWinEvents(ev);
+        setDnsCache(dns);
+        setUsbGuard(usb);
+        setSuspProcs(pr);
+      }
       if (view === "settings") {
         const [auto, userRows, logs] = await Promise.all([
           getAutostart(),
@@ -444,16 +506,20 @@ export default function App() {
     if (view === "websites" && selectedWebsiteId) {
       setDnsRecords(null);
       setSubdomains(null);
+      setTyposquat(null);
+      setTechCves(null);
       setFixBundleLoading(true);
       void Promise.all([
         getWebsiteFindings(selectedWebsiteId),
         getWebsiteHistory(selectedWebsiteId),
         getWebsiteFixBundle(selectedWebsiteId, fixTarget),
+        getWebsiteDiff(selectedWebsiteId),
       ])
-        .then(([nextFindings, nextHistory, nextBundle]) => {
+        .then(([nextFindings, nextHistory, nextBundle, nextDiff]) => {
           setFindings(nextFindings);
           setSiteHistory(nextHistory);
           setFixBundle(nextBundle);
+          setSiteDiff(nextDiff);
           setFtpHost((prev) => prev || nextBundle.domain);
         })
         .catch((err) => setError(err instanceof Error ? err.message : "Gagal memuat temuan."))
@@ -2593,8 +2659,95 @@ export default function App() {
                       <span>
                         Scan terakhir: {formatLocalTime(siteHistory[0]?.scanned_at)}
                       </span>
+                      {siteDiff?.has_diff && (
+                        <span className="mono">
+                          Diff: skor {(siteDiff.score_delta ?? 0) >= 0 ? `+${siteDiff.score_delta}` : siteDiff.score_delta}
+                          {siteDiff.latency_delta_ms !== null && siteDiff.latency_delta_ms !== undefined
+                            ? ` | latency ${siteDiff.latency_delta_ms >= 0 ? `+${siteDiff.latency_delta_ms}` : siteDiff.latency_delta_ms}ms`
+                            : ""}
+                        </span>
+                      )}
                     </div>
                   </>
+                )}
+              </section>
+
+              <section className="panel" aria-labelledby="brand-cve-heading">
+                <div className="panel-head">
+                  <h2 id="brand-cve-heading">Typosquatting & CVE Stack ({selectedSite.domain})</h2>
+                  <div className="record-actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={brandLoading}
+                      onClick={async () => {
+                        setBrandLoading(true);
+                        setError("");
+                        try {
+                          const [ts, cve] = await Promise.all([
+                            getWebsiteTyposquat(selectedSite.id),
+                            getWebsiteCves(selectedSite.id),
+                          ]);
+                          setTyposquat(ts);
+                          setTechCves(cve);
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : "Gagal memeriksa typosquatting/CVE.");
+                        } finally {
+                          setBrandLoading(false);
+                        }
+                      }}
+                    >
+                      {brandLoading ? "Memeriksa..." : "Cek Kembaran & CVE"}
+                    </button>
+                  </div>
+                </div>
+                {!typosquat && !techCves ? (
+                  <div className="state-box">
+                    <p>
+                      Klik Cek Kembaran & CVE untuk mencari domain phishing tiruan aktif dan memeriksa
+                      CVE pada versi library publik via OSV.dev.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="record-list">
+                    {typosquat && (
+                      <div className="explain-box">
+                        <strong>
+                          Domain Tiruan Aktif: {typosquat.live_lookalikes.length} dari {typosquat.checked} variasi dicek
+                        </strong>
+                        {typosquat.live_lookalikes.length === 0 ? (
+                          <p style={{ margin: 0 }}>Tidak ada domain kembaran aktif yang ditemukan.</p>
+                        ) : (
+                          <ul>
+                            {typosquat.live_lookalikes.map((item) => (
+                              <li key={item.domain} className="mono">
+                                {item.domain} ({item.ips.join(", ")})
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+                    {techCves && (
+                      <div className="explain-box">
+                        <strong>Teknologi & CVE (OSV.dev): {techCves.technologies.length} terdeteksi</strong>
+                        {techCves.technologies.length === 0 ? (
+                          <p style={{ margin: 0 }}>Tidak ada versi library/server yang terekspos secara publik.</p>
+                        ) : (
+                          <ul>
+                            {techCves.technologies.map((t, idx) => (
+                              <li key={idx}>
+                                <strong>{t.name} {t.version}</strong>:{" "}
+                                {t.cves.length > 0
+                                  ? t.cves.map((c) => c.id).join(", ")
+                                  : "Tidak ada CVE tercatat"}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
               </section>
 
@@ -2982,12 +3135,290 @@ export default function App() {
     );
   }
 
+  function renderDefenseView() {
+    return (
+      <>
+        <div className="split-grid">
+          <section className="panel" aria-labelledby="nist-heading">
+            <div className="panel-head">
+              <div>
+                <h2 id="nist-heading">Skor Kepatuhan NIST CSF 2.0</h2>
+                <span className="panel-sub">Dihitung langsung dari kondisi jaringan, PC, dan website</span>
+              </div>
+              {compliance && (
+                <span className={compliance.overall_score >= 75 ? "tag tag-good" : "tag tag-warn"}>
+                  SKOR: {compliance.overall_score}/100
+                </span>
+              )}
+            </div>
+            {!compliance ? (
+              <div className="state-box"><p>Memuat scorecard NIST CSF 2.0...</p></div>
+            ) : (
+              <div className="record-list">
+                {compliance.nist_csf_2.map((fn) => (
+                  <div className="kv-item" key={fn.function}>
+                    <span>{fn.function} ({fn.score}/100)</span>
+                    <strong>{fn.detail}</strong>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="panel" aria-labelledby="mitre-heading">
+            <div className="panel-head">
+              <h2 id="mitre-heading">Peta Deteksi MITRE ATT&amp;CK</h2>
+              <span className="panel-sub">{mitre?.tactics_count ?? 0} taktik terpetakan</span>
+            </div>
+            {!mitre || mitre.matrix.length === 0 ? (
+              <div className="state-box"><p>Belum ada alert atau temuan yang terpetakan ke teknik MITRE ATT&amp;CK.</p></div>
+            ) : (
+              <div className="record-list">
+                {mitre.matrix.map((row) => (
+                  <article className="record-card" key={row.tactic}>
+                    <div className="record-top">
+                      <span className="record-title">{row.tactic}</span>
+                      <span className="tag">{row.techniques.length} teknik</span>
+                    </div>
+                    <div className="record-tags">
+                      {row.techniques.map((t) => (
+                        <span className={t.high > 0 ? "tag tag-high" : "tag"} key={t.technique_id}>
+                          {t.technique_id} {t.technique} ({t.count})
+                        </span>
+                      ))}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+
+        <div className="split-grid">
+          <section className="panel" aria-labelledby="honeypot-heading">
+            <div className="panel-head">
+              <div>
+                <h2 id="honeypot-heading">LAN Honeypot (Port Jebakan TCP)</h2>
+                <span className="panel-sub">Menangkap perangkat LAN yang melakukan port scan / lateral movement</span>
+              </div>
+              <span className={honeypot?.running ? "tag tag-good" : "tag"}>
+                {honeypot?.running ? `AKTIF PORT ${honeypot.port}` : "NONAKTIF"}
+              </span>
+            </div>
+            <div className="record-actions">
+              {honeypot?.running ? (
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={async () => {
+                    setHoneypot(await stopHoneypot());
+                    setNotice("LAN Honeypot dihentikan.");
+                  }}
+                >
+                  Hentikan Honeypot
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={async () => {
+                    try {
+                      setHoneypot(await startHoneypot(2323));
+                      setNotice("LAN Honeypot aktif mendengarkan port TCP 2323.");
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : "Gagal menyalakan honeypot.");
+                    }
+                  }}
+                >
+                  Aktifkan Honeypot (Port 2323)
+                </button>
+              )}
+            </div>
+            {honeypot && honeypot.recent_hits.length > 0 ? (
+              <div className="record-list">
+                {honeypot.recent_hits.map((hit, idx) => (
+                  <div className="kv-item" key={idx}>
+                    <span>INTRUDER TERDETEKSI ({formatLocalTime(hit.timestamp)})</span>
+                    <strong className="mono">{hit.ip}:{hit.remote_port} -&gt; TCP {hit.honeypot_port}</strong>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="state-box"><p>Belum ada koneksi penyusup ke port jebakan.</p></div>
+            )}
+          </section>
+
+          <section className="panel" aria-labelledby="canary-heading">
+            <div className="panel-head">
+              <div>
+                <h2 id="canary-heading">Anti-Ransomware Canary Files</h2>
+                <span className="panel-sub">File umpan tersembunyi di Documents untuk mendeteksi enkripsi massal</span>
+              </div>
+              <span className={canary && canary.tampered > 0 ? "tag tag-high" : "tag tag-good"}>
+                {canary ? `${canary.total} FILE (${canary.tampered} BERUBAH)` : "-"}
+              </span>
+            </div>
+            <div className="record-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={async () => {
+                  await deployCanary();
+                  setCanary(await checkCanary());
+                  setNotice("File umpan anti-ransomware berhasil dipasang di Documents.");
+                }}
+              >
+                Pasang File Umpan
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={async () => {
+                  setCanary(await checkCanary());
+                  setNotice("Integritas file umpan telah diperiksa.");
+                }}
+              >
+                Cek Integritas Sekarang
+              </button>
+            </div>
+            {canary && canary.files.length > 0 ? (
+              <div className="record-list">
+                {canary.files.map((f, idx) => (
+                  <div className="kv-item" key={idx}>
+                    <span>Status: {f.status}</span>
+                    <strong className="mono">{f.file_path}</strong>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="state-box"><p>Klik Pasang File Umpan untuk mengaktifkan proteksi canary lokal.</p></div>
+            )}
+          </section>
+        </div>
+
+        <div className="split-grid">
+          <section className="panel" aria-labelledby="lolbin-heading">
+            <div className="panel-head">
+              <h2 id="lolbin-heading">Process Tree &amp; LOLBins Monitor</h2>
+              <span className={suspProcs && suspProcs.count > 0 ? "tag tag-high" : "tag tag-good"}>
+                {suspProcs ? `${suspProcs.count} MENCURIGAKAN` : "-"}
+              </span>
+            </div>
+            {!suspProcs || suspProcs.processes.length === 0 ? (
+              <div className="state-box"><p>Tidak ditemukan rantai proses berbahaya (Office -&gt; PowerShell/CMD atau proses Temp).</p></div>
+            ) : (
+              <div className="record-list">
+                {suspProcs.processes.map((p) => (
+                  <article className="record-card" key={`${p.pid}-${p.process}`}>
+                    <div className="record-top">
+                      <span className="record-title">{p.parent} -&gt; {p.process} (PID {p.pid})</span>
+                      <span className={severityTagClass(p.severity)}>{p.severity.toUpperCase()}</span>
+                    </div>
+                    <p style={{ margin: 0, fontSize: "0.86rem" }}>{p.reason}</p>
+                    <span className="mono panel-sub">{p.exe}</span>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="panel" aria-labelledby="winev-heading">
+            <div className="panel-head">
+              <h2 id="winev-heading">Windows Security Event Log Hunter</h2>
+              <span className="panel-sub">Event 4625, 4720, 4732, 1102 (24 jam)</span>
+            </div>
+            {winEvents && winEvents.events.length > 0 ? (
+              <div className="record-list">
+                {winEvents.events.slice(0, 12).map((ev, idx) => (
+                  <article className="record-card" key={idx}>
+                    <div className="record-top">
+                      <span className="record-title">Event {ev.event_id}: {ev.label}</span>
+                      <span className={severityTagClass(ev.severity)}>{ev.severity.toUpperCase()}</span>
+                    </div>
+                    <p style={{ margin: 0, fontSize: "0.85rem", color: "var(--muted)" }}>{ev.message}</p>
+                  </article>
+                ))}
+              </div>
+            ) : (
+              <div className="state-box"><p>{winEvents?.note || "Tidak ada event keamanan berisiko dalam 24 jam terakhir."}</p></div>
+            )}
+          </section>
+        </div>
+
+        <div className="split-grid">
+          <section className="panel" aria-labelledby="dnscache-heading">
+            <div className="panel-head">
+              <h2 id="dnscache-heading">DNS Cache Phishing Guard</h2>
+              <span className="panel-sub">
+                {dnsCache ? `${dnsCache.total_domains} domain di cache, ${dnsCache.flagged.length} ditandai` : "-"}
+              </span>
+            </div>
+            {!dnsCache || dnsCache.flagged.length === 0 ? (
+              <div className="state-box"><p>Tidak ada domain berpola phishing atau TLD berisiko di cache DNS Windows saat ini.</p></div>
+            ) : (
+              <div className="record-list">
+                {dnsCache.flagged.map((item) => (
+                  <article className="record-card" key={item.domain}>
+                    <div className="record-top">
+                      <span className="record-title mono">{item.domain}</span>
+                      <span className={severityTagClass(item.severity)}>{item.severity.toUpperCase()}</span>
+                    </div>
+                    <p style={{ margin: 0, fontSize: "0.85rem" }}>{item.reason}</p>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="panel" aria-labelledby="usb-heading">
+            <div className="panel-head">
+              <h2 id="usb-heading">USB Device Guard (Windows)</h2>
+              <span className={usbGuard && usbGuard.untrusted_count > 0 ? "tag tag-warn" : "tag tag-good"}>
+                {usbGuard ? `${usbGuard.total} USB (${usbGuard.untrusted_count} baru)` : "-"}
+              </span>
+            </div>
+            {!usbGuard || usbGuard.devices.length === 0 ? (
+              <div className="state-box"><p>Tidak ada perangkat USB yang terbaca.</p></div>
+            ) : (
+              <div className="record-list">
+                {usbGuard.devices.slice(0, 12).map((u) => (
+                  <div className="setting-row" key={u.instance_id}>
+                    <div className="setting-info">
+                      <strong>{u.name}</strong>
+                      <span className="mono">{u.manufacturer} | {u.trusted ? "TERPERCAYA" : "BELUM DIKENAL"}</span>
+                    </div>
+                    {!u.trusted && (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={async () => {
+                          await trustUsbDevice(u.instance_id, u.name, u.manufacturer);
+                          setUsbGuard(await getUsbDevices());
+                          setNotice(`USB ${u.name} ditandai terpercaya.`);
+                        }}
+                      >
+                        Tandai Aman
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      </>
+    );
+  }
+
   function renderSettingsView() {
     const toggleRows: Array<{
       key:
         | "monitoring_enabled"
         | "notifications_enabled"
         | "port_scan_enabled"
+        | "soar_auto_incident_high"
+        | "soar_auto_firewall_c2"
+        | "telegram_bot_enabled"
         | "cloud_sync_enabled"
         | "cloud_device_sharing";
       title: string;
@@ -3007,6 +3438,21 @@ export default function App() {
         key: "port_scan_enabled",
         title: "Audit port perangkat LAN otomatis saat siklus agent",
         desc: "Memeriksa port umum berisiko (Telnet, FTP, SMB, RDP, VNC, Redis) pada perangkat lokal.",
+      },
+      {
+        key: "soar_auto_incident_high",
+        title: "SOAR: Buat Incident Case otomatis untuk setiap Alert High",
+        desc: "Otomatis membuka kasus investigasi baru setiap kali ancaman tingkat High terdeteksi.",
+      },
+      {
+        key: "soar_auto_firewall_c2",
+        title: "SOAR: Karantina otomatis IP Threat Intel C2 di Windows Firewall",
+        desc: "Langsung memblokir IP berbahaya jika terdeteksi koneksi keluar dari PC ini.",
+      },
+      {
+        key: "telegram_bot_enabled",
+        title: "Bot Telegram Interaktif 2 Arah (/status, /alerts, /block)",
+        desc: "Mengizinkan perintah remote SOC hanya dari Telegram Chat ID pemilik yang tersimpan.",
       },
       {
         key: "cloud_sync_enabled",
@@ -3051,6 +3497,12 @@ export default function App() {
               >
                 {sendingDigest ? "Mengirim..." : "Kirim Rekap ke Telegram/Webhook"}
               </button>
+              <a className="btn" href={siemReportUrl("sarif")} target="_blank" rel="noreferrer">
+                SIEM SARIF
+              </a>
+              <a className="btn" href={siemReportUrl("cef")} target="_blank" rel="noreferrer">
+                SIEM CEF
+              </a>
             </div>
           </div>
 
@@ -3567,6 +4019,22 @@ export default function App() {
                 <summary style={{ fontWeight: 600, fontSize: "0.9rem" }}>
                   Riwayat Audit Trail ({auditLogs.length} aksi terakhir)
                 </summary>
+                <div className="record-actions" style={{ marginTop: "8px" }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={async () => {
+                      const check = await verifyAuditLogs();
+                      setNotice(
+                        check.valid
+                          ? `Integritas Audit Log VALID (${check.checked_entries} entri terverifikasi rantai SHA-256).`
+                          : `PERINGATAN: Rantai hash Audit Log rusak pada ID: ${check.broken_ids.join(", ")}`
+                      );
+                    }}
+                  >
+                    Verifikasi Rantai Hash Audit Log
+                  </button>
+                </div>
                 <div className="record-list" style={{ marginTop: "8px" }}>
                   {auditLogs.slice(0, 20).map((log) => (
                     <div className="kv-item" key={log.id}>
@@ -3753,6 +4221,7 @@ export default function App() {
                 {view === "devices" && renderDevicesView()}
                 {view === "websites" && renderWebsitesView()}
                 {view === "alerts" && renderAlertsView()}
+                {view === "defense" && renderDefenseView()}
                 {view === "settings" && renderSettingsView()}
               </>
             )}

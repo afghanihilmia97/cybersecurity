@@ -32,11 +32,16 @@ from agent.network_discovery import (
     get_local_outbound_connections,
 )
 from agent.wifi_monitor import get_wifi_info
+from backend.active_defense import (
+    check_canary_files, deploy_canary_files, honeypot, hunt_suspicious_processes,
+    hunt_windows_events, inspect_dns_cache, list_usb_devices,
+)
 from backend.ai_assistant import analyze_security_posture, draft_remediation, explain_alert
 from backend.alerts import raise_alert
 from backend.anomaly_engine import detect_network_anomalies
 from backend.auth import (
-    auth_is_enabled, create_session, get_session, hash_password, record_audit, verify_password,
+    auth_is_enabled, create_session, get_session, hash_password, record_audit,
+    verify_audit_chain, verify_password,
 )
 from backend.cloud_sync import cloud_configured, enqueue, sync_pending
 from backend.database import (
@@ -52,7 +57,10 @@ from backend.remediator import (
     FixTarget, apply_htaccess_remote, generate_fix_bundle, restore_htaccess_remote,
 )
 from backend.router_control import router_block_device
+from backend.soar_mitre import build_mitre_matrix, compute_compliance_scorecard, map_mitre_attack
+from backend.telegram_bot import start_telegram_bot_thread
 from backend.threat_intel import check_ip_threat, get_threat_intel_status, refresh_threat_feeds
+from scanners.advanced_web import check_typosquatting, compute_website_diff, detect_tech_and_cves
 from scanners.change_detector import compare_baseline
 from scanners.domain_intel import discover_subdomains
 from scanners.integrity_scanner import scan_remote_webshells
@@ -134,6 +142,7 @@ async def lifespan(_app: FastAPI):
     if os.getenv("AI_SECURITY_DISABLE_SCHEDULER") != "1":
         threading.Thread(target=_website_monitor_loop, daemon=True).start()
         threading.Thread(target=_maintenance_loop, daemon=True).start()
+        start_telegram_bot_thread()
     yield
 
 
@@ -1477,6 +1486,9 @@ BOOL_SETTINGS = {
     "notifications_enabled",
     "port_scan_enabled",
     "weekly_digest_enabled",
+    "soar_auto_incident_high",
+    "soar_auto_firewall_c2",
+    "telegram_bot_enabled",
 }
 INT_SETTINGS = {
     "offline_after_minutes": (1, 1440),
@@ -1517,6 +1529,9 @@ def list_settings():
         "notifications_enabled": stored.get("notifications_enabled", "true"),
         "port_scan_enabled": stored.get("port_scan_enabled", "false"),
         "weekly_digest_enabled": stored.get("weekly_digest_enabled", "false"),
+        "soar_auto_incident_high": stored.get("soar_auto_incident_high", "false"),
+        "soar_auto_firewall_c2": stored.get("soar_auto_firewall_c2", "false"),
+        "telegram_bot_enabled": stored.get("telegram_bot_enabled", "false"),
         "cloud_sync_enabled": stored.get("cloud_sync_enabled", "false"),
         "cloud_device_sharing": stored.get("cloud_device_sharing", "false"),
         "cloud_configured": cloud_configured(),
@@ -2190,6 +2205,187 @@ def list_audit_logs(limit: int = Query(100, ge=1, le=500)):
                 "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
         ]
+
+
+@api.get("/audit-logs/verify")
+def verify_audit_logs():
+    with get_connection() as connection:
+        return verify_audit_chain(connection)
+
+
+@api.get("/mitre/matrix")
+def mitre_matrix():
+    with get_connection() as connection:
+        alerts = [dict(r) for r in connection.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT 300").fetchall()]
+        findings = [dict(r) for r in connection.execute("SELECT * FROM website_findings ORDER BY id DESC LIMIT 300").fetchall()]
+    return build_mitre_matrix(alerts, findings)
+
+
+@api.get("/compliance/scorecard")
+def compliance_scorecard():
+    ov = overview()
+    audit = run_host_audit()
+    with get_connection() as connection:
+        websites = [dict(r) for r in connection.execute("SELECT * FROM websites").fetchall()]
+        devices = [_hydrate_device(r) for r in connection.execute("SELECT * FROM devices").fetchall()]
+    return compute_compliance_scorecard(ov, audit, websites, devices)
+
+
+@api.post("/defense/canary/deploy")
+def api_deploy_canary():
+    return {"files": deploy_canary_files()}
+
+
+@api.get("/defense/canary/check")
+def api_check_canary():
+    return check_canary_files()
+
+
+@api.get("/defense/honeypot")
+def api_honeypot_status():
+    return honeypot.status()
+
+
+@api.post("/defense/honeypot/start")
+def api_honeypot_start(port: int = Query(2323, ge=1024, le=65535)):
+    try:
+        return honeypot.start(port)
+    except OSError as exc:
+        raise HTTPException(409, f"Gagal membuka port honeypot {port}: {exc}") from exc
+
+
+@api.post("/defense/honeypot/stop")
+def api_honeypot_stop():
+    return honeypot.stop()
+
+
+@api.get("/defense/events")
+def api_windows_events():
+    return hunt_windows_events()
+
+
+@api.get("/defense/dns-cache")
+def api_dns_cache():
+    return inspect_dns_cache()
+
+
+class UsbTrustIn(BaseModel):
+    instance_id: str = Field(min_length=2, max_length=300)
+    name: str = ""
+    manufacturer: str = ""
+
+
+@api.get("/defense/usb")
+def api_usb_devices():
+    connected = list_usb_devices()
+    with get_connection() as connection:
+        trusted_ids = {r["instance_id"] for r in connection.execute("SELECT instance_id FROM trusted_usb").fetchall()}
+    for item in connected:
+        item["trusted"] = item["instance_id"] in trusted_ids
+    return {"total": len(connected), "untrusted_count": sum(1 for i in connected if not i["trusted"]), "devices": connected}
+
+
+@api.post("/defense/usb/trust")
+def api_trust_usb(payload: UsbTrustIn):
+    with get_connection() as connection:
+        connection.execute(
+            "INSERT INTO trusted_usb(instance_id,name,manufacturer) VALUES(?,?,?) "
+            "ON CONFLICT(instance_id) DO UPDATE SET name=excluded.name",
+            (payload.instance_id, payload.name, payload.manufacturer),
+        )
+    return {"ok": True}
+
+
+@api.get("/defense/processes")
+def api_suspicious_processes():
+    items = hunt_suspicious_processes()
+    return {"count": len(items), "processes": items}
+
+
+@api.get("/websites/{website_id}/diff")
+def api_website_diff(website_id: int):
+    with get_connection() as connection:
+        if not connection.execute("SELECT id FROM websites WHERE id=?", (website_id,)).fetchone():
+            raise HTTPException(404, "Website not found")
+        return compute_website_diff(connection, website_id)
+
+
+@api.get("/websites/{website_id}/typosquat")
+def api_website_typosquat(website_id: int):
+    with get_connection() as connection:
+        row = connection.execute("SELECT domain FROM websites WHERE id=?", (website_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Website not found")
+    return check_typosquatting(row["domain"])
+
+
+@api.get("/websites/{website_id}/cves")
+def api_website_cves(website_id: int):
+    with get_connection() as connection:
+        row = connection.execute("SELECT domain FROM websites WHERE id=?", (website_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Website not found")
+    html = ""
+    server_hdr = ""
+    try:
+        resp = requests.get(f"https://{row['domain']}/", timeout=8, headers={"User-Agent": "AI-Network-Security/1.5"})
+        html = resp.text[:300_000]
+        server_hdr = resp.headers.get("Server", "")
+    except requests.RequestException:
+        pass
+    return detect_tech_and_cves(row["domain"], html=html, server_header=server_hdr)
+
+
+@api.get("/reports/siem.sarif")
+def export_siem_sarif():
+    with get_connection() as connection:
+        findings = [dict(r) for r in connection.execute(
+            """SELECT w.domain, f.* FROM website_findings f JOIN websites w ON w.id = f.website_id ORDER BY f.id DESC LIMIT 200"""
+        ).fetchall()]
+    level_map = {"High": "error", "Medium": "warning", "Low": "note", "Info": "note"}
+    results = []
+    for f in findings:
+        mitre = map_mitre_attack(f["title"], f["category"])
+        results.append({
+            "ruleId": mitre["technique_id"],
+            "level": level_map.get(f["severity"], "note"),
+            "message": {"text": f"[{f['domain']}] {f['title']}: {f['description']}"},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": f"https://{f['domain']}/"}}}],
+        })
+    sarif = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {"name": "AI Network Security", "version": "1.5.0"}},
+            "results": results,
+        }],
+    }
+    return Response(
+        content=json.dumps(sarif, indent=2),
+        media_type="application/sarif+json",
+        headers={"Content-Disposition": 'attachment; filename="ai-network-security.sarif"'},
+    )
+
+
+@api.get("/reports/siem.cef")
+def export_siem_cef():
+    with get_connection() as connection:
+        alerts = [dict(r) for r in connection.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT 300").fetchall()]
+    sev_num = {"Info": 2, "Low": 4, "Medium": 7, "High": 9}
+    lines = []
+    for a in alerts:
+        mitre = map_mitre_attack(a["title"], a["category"])
+        title = str(a["title"]).replace("|", "\\|")
+        msg = str(a["message"] or "").replace("\n", " ").replace("=", "\\=")
+        lines.append(
+            f"CEF:0|AINetworkSecurity|MiniSOC|1.5|{mitre['technique_id']}|{title}|"
+            f"{sev_num.get(a['severity'], 5)}|cat={a['category']} msg={msg} rt={a['created_at']}"
+        )
+    return Response(
+        content="\n".join(lines) + "\n",
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="ai-network-security.cef"'},
+    )
 
 
 app.include_router(api)

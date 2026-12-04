@@ -262,7 +262,22 @@ def init_db() -> None:
                 action TEXT NOT NULL,
                 target TEXT,
                 detail TEXT,
+                prev_hash TEXT,
+                entry_hash TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS canary_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_path TEXT UNIQUE NOT NULL,
+                sha256 TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'OK',
+                last_checked TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS trusted_usb (
+                instance_id TEXT PRIMARY KEY,
+                name TEXT,
+                manufacturer TEXT,
+                trusted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             """
         )
@@ -306,6 +321,8 @@ def init_db() -> None:
         _add_column(connection, "website_scan_history", "response_time_ms", "INTEGER")
         _add_column(connection, "remediation_plans", "website_id", "INTEGER")
         _add_column(connection, "remediation_plans", "finding_title", "TEXT")
+        _add_column(connection, "audit_logs", "prev_hash", "TEXT")
+        _add_column(connection, "audit_logs", "entry_hash", "TEXT")
 
         _normalize_existing_devices(connection)
         connection.executescript(

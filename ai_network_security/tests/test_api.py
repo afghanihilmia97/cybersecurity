@@ -440,3 +440,36 @@ def test_host_audit_incidents_live_events_and_multiuser_auth():
         with get_connection() as conn:
             conn.execute("DELETE FROM sessions")
             conn.execute("DELETE FROM users")
+
+
+def test_soar_mitre_compliance_defense_siem_and_audit_chain():
+    assert client.get("/api/mitre/matrix").status_code == 200
+    comp = client.get("/api/compliance/scorecard")
+    assert comp.status_code == 200
+    assert len(comp.json()["nist_csf_2"]) == 5
+
+    verify = client.get("/api/audit-logs/verify")
+    assert verify.status_code == 200
+    assert verify.json()["valid"] is True
+
+    sarif = client.get("/api/reports/siem.sarif")
+    assert sarif.status_code == 200
+    assert sarif.json()["version"] == "2.1.0"
+
+    cef = client.get("/api/reports/siem.cef")
+    assert cef.status_code == 200
+    assert "CEF:0|AINetworkSecurity" in cef.text or cef.text == "\n"
+
+    assert client.get("/api/defense/honeypot").status_code == 200
+    assert client.get("/api/defense/processes").status_code == 200
+    assert client.get("/api/defense/dns-cache").status_code == 200
+    assert client.get("/api/defense/usb").status_code == 200
+
+    from backend.telegram_bot import handle_telegram_command
+    assert "Status SOC Lokal" in handle_telegram_command("/status")
+    assert "Remote SOC Bot" in handle_telegram_command("/help")
+
+    from scanners.advanced_web import _generate_lookalikes
+    variants = _generate_lookalikes("jakartafotocopy.com")
+    assert "jakartafotokopy.com" in variants
+    assert "jakartafotocopy.net" in variants
