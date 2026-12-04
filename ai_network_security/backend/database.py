@@ -227,6 +227,43 @@ def init_db() -> None:
                 UNIQUE(website_id, file_path),
                 FOREIGN KEY(website_id) REFERENCES websites(id)
             );
+            CREATE TABLE IF NOT EXISTS incidents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'Medium',
+                status TEXT NOT NULL DEFAULT 'OPEN',
+                summary TEXT,
+                notes TEXT,
+                alert_ids TEXT DEFAULT '[]',
+                created_by TEXT DEFAULT 'local',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                resolved_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'viewer',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                username TEXT NOT NULL,
+                role TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT,
+                detail TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             """
         )
         connection.execute("DROP TABLE IF EXISTS arp_observations")
@@ -256,6 +293,10 @@ def init_db() -> None:
         _add_column(connection, "alerts", "acknowledged_at", "TEXT")
         for column, decl in (
             ("ssl_expires_at", "TEXT"),
+            ("ssl_grade", "TEXT"),
+            ("tls_version", "TEXT"),
+            ("ssl_cipher", "TEXT"),
+            ("ssl_issuer", "TEXT"),
             ("http_status", "INTEGER"),
             ("last_error", "TEXT"),
             ("response_time_ms", "INTEGER"),

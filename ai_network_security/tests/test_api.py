@@ -383,3 +383,60 @@ def test_mini_soc_nodes_anomalies_firewall_threat_intel_and_webshell():
         assert res.status_code == 200
         assert res.json()["suspicious_count"] == 1
         assert res.json()["baseline_initialized"] is True
+
+
+def test_host_audit_incidents_live_events_and_multiuser_auth():
+    audit = client.get("/api/host/audit")
+    assert audit.status_code == 200
+    assert 0 <= audit.json()["score"] <= 100
+    assert isinstance(audit.json()["checks"], list)
+
+    inc = client.post(
+        "/api/incidents",
+        json={"title": "Suspicious C2 traffic", "severity": "High", "summary": "Test case"},
+    )
+    assert inc.status_code == 200
+    inc_id = inc.json()["id"]
+    updated = client.patch(f"/api/incidents/{inc_id}", json={"status": "RESOLVED", "notes": "Blocked"})
+    assert updated.status_code == 200
+    assert updated.json()["status"] == "RESOLVED"
+
+    exported = client.get(f"/api/incidents/{inc_id}/export")
+    assert exported.status_code == 200
+    assert exported.json()["incident"]["id"] == inc_id
+
+    events = client.get("/api/events/recent")
+    assert events.status_code == 200
+    assert len(events.json()) >= 1
+
+    # Multi-user auth lifecycle (cleaned up after test so other tests stay in local mode)
+    from backend.database import get_connection
+    try:
+        setup = client.post("/api/auth/setup", json={"username": "socadmin", "password": "strongpassword"})
+        assert setup.status_code == 200
+        admin_token = setup.json()["token"]
+        assert client.get("/api/overview").status_code == 401
+        assert client.get("/api/overview", headers={"X-Session-Token": admin_token}).status_code == 200
+
+        viewer_created = client.post(
+            "/api/auth/users",
+            headers={"X-Session-Token": admin_token},
+            json={"username": "auditor", "password": "viewerpassword", "role": "viewer"},
+        )
+        assert viewer_created.status_code == 200
+        viewer_login = client.post("/api/auth/login", json={"username": "auditor", "password": "viewerpassword"})
+        viewer_token = viewer_login.json()["token"]
+        assert client.get("/api/overview", headers={"X-Session-Token": viewer_token}).status_code == 200
+        assert client.post(
+            "/api/incidents",
+            headers={"X-Session-Token": viewer_token},
+            json={"title": "Should fail", "severity": "Low"},
+        ).status_code == 403
+
+        logs = client.get("/api/audit-logs", headers={"X-Session-Token": admin_token})
+        assert logs.status_code == 200
+        assert any(l["action"] == "AUTH_SETUP" for l in logs.json())
+    finally:
+        with get_connection() as conn:
+            conn.execute("DELETE FROM sessions")
+            conn.execute("DELETE FROM users")

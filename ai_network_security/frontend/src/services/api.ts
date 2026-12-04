@@ -3,6 +3,7 @@ export const API_BASE =
   "http://127.0.0.1:8000";
 
 const API_KEY_STORAGE = "ai_security_api_key";
+const SESSION_TOKEN_STORAGE = "ai_security_session_token";
 
 export function getStoredApiKey(): string {
   try {
@@ -18,6 +19,26 @@ export function setStoredApiKey(value: string): void {
       sessionStorage.setItem(API_KEY_STORAGE, value.trim());
     } else {
       sessionStorage.removeItem(API_KEY_STORAGE);
+    }
+  } catch {
+    // Ignore storage errors in restricted browsing modes.
+  }
+}
+
+export function getSessionToken(): string {
+  try {
+    return sessionStorage.getItem(SESSION_TOKEN_STORAGE) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setSessionToken(value: string): void {
+  try {
+    if (value.trim()) {
+      sessionStorage.setItem(SESSION_TOKEN_STORAGE, value.trim());
+    } else {
+      sessionStorage.removeItem(SESSION_TOKEN_STORAGE);
     }
   } catch {
     // Ignore storage errors in restricted browsing modes.
@@ -146,6 +167,74 @@ export interface WebshellScanResult {
   baseline_initialized: boolean;
 }
 
+export interface HostAuditCheck {
+  id: string;
+  title: string;
+  status: "PASS" | "WARN" | "FAIL" | "INFO";
+  detail: string;
+  recommendation?: string;
+}
+
+export interface HostStartupEntry {
+  scope: string;
+  name: string;
+  command: string;
+  suspicious: boolean;
+}
+
+export interface HostAuditReport {
+  audited_at: string;
+  score: number;
+  checks: HostAuditCheck[];
+  startup_entries: HostStartupEntry[];
+  suspicious_startup_count: number;
+}
+
+export interface IncidentCase {
+  id: number;
+  title: string;
+  severity: "Info" | "Low" | "Medium" | "High";
+  status: "OPEN" | "INVESTIGATING" | "CONTAINED" | "RESOLVED";
+  summary: string | null;
+  notes: string | null;
+  alert_ids: number[];
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  resolved_at: string | null;
+}
+
+export interface LiveSocEvent {
+  id: number;
+  type: string;
+  severity: string;
+  title: string;
+  detail: string;
+  timestamp: string;
+}
+
+export interface AuthStatus {
+  auth_enabled: boolean;
+  authenticated: boolean;
+  user: { username: string; role: "admin" | "viewer" } | null;
+}
+
+export interface UserAccount {
+  id: number;
+  username: string;
+  role: "admin" | "viewer";
+  created_at: string;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  actor: string;
+  action: string;
+  target: string | null;
+  detail: string | null;
+  created_at: string;
+}
+
 export interface Device {
   id: number;
   ip: string | null;
@@ -203,6 +292,10 @@ export interface Website {
   domain: string;
   status: string;
   ssl_status: string;
+  ssl_grade: string | null;
+  tls_version: string | null;
+  ssl_cipher: string | null;
+  ssl_issuer: string | null;
   ssl_expires_at: string | null;
   domain_expires_at: string | null;
   http_status: number | null;
@@ -367,6 +460,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (key) {
     headers.set("X-API-Key", key);
   }
+  const token = getSessionToken();
+  if (token) {
+    headers.set("X-Session-Token", token);
+  }
   if (init.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
@@ -386,19 +483,32 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+function authQuerySuffix(prefix: "?" | "&" = "?"): string {
+  const parts: string[] = [];
+  const key = getStoredApiKey();
+  const token = getSessionToken();
+  if (key) parts.push(`key=${encodeURIComponent(key)}`);
+  if (token) parts.push(`token=${encodeURIComponent(token)}`);
+  return parts.length ? `${prefix}${parts.join("&")}` : "";
+}
+
 export function reportUrl(
   kind: "network" | "websites" | "alerts",
   format: "json" | "csv" | "pdf"
 ): string {
-  const key = getStoredApiKey();
-  const suffix = key ? `?key=${encodeURIComponent(key)}` : "";
-  return `${API_BASE}/api/reports/${kind}.${format}${suffix}`;
+  return `${API_BASE}/api/reports/${kind}.${format}${authQuerySuffix("?")}`;
 }
 
 export function executiveReportUrl(): string {
-  const key = getStoredApiKey();
-  const suffix = key ? `?key=${encodeURIComponent(key)}` : "";
-  return `${API_BASE}/api/reports/executive.pdf${suffix}`;
+  return `${API_BASE}/api/reports/executive.pdf${authQuerySuffix("?")}`;
+}
+
+export function incidentExportUrl(id: number): string {
+  return `${API_BASE}/api/incidents/${id}/export${authQuerySuffix("?")}`;
+}
+
+export function eventsStreamUrl(): string {
+  return `${API_BASE}/api/events/stream${authQuerySuffix("?")}`;
 }
 
 export const sendWeeklyDigest = () =>
@@ -561,3 +671,52 @@ export const createBackup = () =>
   request<{ backup_path: string }>("/api/maintenance/backup", { method: "POST" });
 export const purgeOldData = (days: number) =>
   request<Record<string, number>>(`/api/maintenance/purge?days=${days}`, { method: "POST" });
+
+export const getHostAudit = () => request<HostAuditReport>("/api/host/audit");
+export const getIncidents = () => request<IncidentCase[]>("/api/incidents");
+export const createIncident = (payload: {
+  title: string;
+  severity: "Info" | "Low" | "Medium" | "High";
+  summary?: string;
+  notes?: string;
+  alert_ids?: number[];
+}) =>
+  request<IncidentCase>("/api/incidents", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+export const updateIncident = (
+  id: number,
+  patch: {
+    status?: "OPEN" | "INVESTIGATING" | "CONTAINED" | "RESOLVED";
+    severity?: "Info" | "Low" | "Medium" | "High";
+    notes?: string;
+  }
+) =>
+  request<IncidentCase>(`/api/incidents/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+export const getRecentEvents = () => request<LiveSocEvent[]>("/api/events/recent");
+
+export const getAuthStatus = () => request<AuthStatus>("/api/auth/status");
+export const setupAdmin = (username: string, password: string) =>
+  request<{ token: string; username: string; role: "admin" | "viewer" }>("/api/auth/setup", {
+    method: "POST",
+    body: JSON.stringify({ username, password }),
+  });
+export const loginUser = (username: string, password: string) =>
+  request<{ token: string; username: string; role: "admin" | "viewer" }>("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ username, password }),
+  });
+export const logoutUser = () => request<{ ok: boolean }>("/api/auth/logout", { method: "POST" });
+export const getUsers = () => request<UserAccount[]>("/api/auth/users");
+export const createUser = (username: string, password: string, role: "admin" | "viewer") =>
+  request<UserAccount>("/api/auth/users", {
+    method: "POST",
+    body: JSON.stringify({ username, password, role }),
+  });
+export const deleteUser = (id: number) =>
+  request<{ ok: boolean }>(`/api/auth/users/${id}`, { method: "DELETE" });
+export const getAuditLogs = () => request<AuditLogEntry[]>("/api/audit-logs");

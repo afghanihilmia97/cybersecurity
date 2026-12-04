@@ -4,6 +4,7 @@ import ipaddress
 import json
 import logging
 import os
+import queue
 import re
 import secrets
 import sqlite3
@@ -23,6 +24,7 @@ import requests
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from agent.network_discovery import (
@@ -33,10 +35,15 @@ from agent.wifi_monitor import get_wifi_info
 from backend.ai_assistant import analyze_security_posture, draft_remediation, explain_alert
 from backend.alerts import raise_alert
 from backend.anomaly_engine import detect_network_anomalies
+from backend.auth import (
+    auth_is_enabled, create_session, get_session, hash_password, record_audit, verify_password,
+)
 from backend.cloud_sync import cloud_configured, enqueue, sync_pending
 from backend.database import (
     UNKNOWN_MAC, backup_database, get_connection, init_db, purge_old_data, utc_now,
 )
+from backend.event_bus import format_sse, get_recent_events, publish_event, subscribe, unsubscribe
+from backend.host_audit import run_host_audit
 from backend.host_firewall import (
     apply_windows_firewall_block, remove_windows_firewall_block, validate_block_ip,
 )
@@ -130,14 +137,43 @@ async def lifespan(_app: FastAPI):
     yield
 
 
+def _extract_session_token(request: Request, authorization: str | None = None, x_session_token: str | None = None) -> str | None:
+    if x_session_token:
+        return x_session_token.strip()
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    return request.query_params.get("token")
+
+
 def require_local_api_key(
     request: Request,
     x_api_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+    x_session_token: str | None = Header(default=None),
 ) -> None:
     required = os.getenv("AI_SECURITY_API_KEY")
     supplied = x_api_key or request.query_params.get("api_key") or request.query_params.get("key") or ""
     if required and not secrets.compare_digest(supplied, required):
         raise HTTPException(status_code=401, detail="Invalid API key")
+
+    with get_connection() as connection:
+        if not auth_is_enabled(connection):
+            request.state.actor = "local"
+            request.state.role = "admin"
+            return
+        # Allow local agent ingestion endpoints if API key matches (or loopback without users blocking agent)
+        if request.url.path in {"/api/networks", "/api/devices/scan"} and request.method == "POST":
+            request.state.actor = "agent"
+            request.state.role = "admin"
+            return
+        token = _extract_session_token(request, authorization, x_session_token)
+        session = get_session(connection, token)
+        if not session:
+            raise HTTPException(status_code=401, detail="Login required")
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and session["role"] != "admin":
+            raise HTTPException(status_code=403, detail="Admin role required for this action")
+        request.state.actor = session["username"]
+        request.state.role = session["role"]
 
 
 init_db()
@@ -160,7 +196,96 @@ api = APIRouter(prefix="/api", dependencies=[Depends(require_local_api_key)])
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "auth_required": bool(os.getenv("AI_SECURITY_API_KEY"))}
+    with get_connection() as connection:
+        users_enabled = auth_is_enabled(connection)
+    return {
+        "ok": True,
+        "auth_required": bool(os.getenv("AI_SECURITY_API_KEY")),
+        "user_auth_enabled": users_enabled,
+    }
+
+
+class AuthCredentialsIn(BaseModel):
+    username: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=6, max_length=200)
+
+
+class UserCreateIn(BaseModel):
+    username: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=6, max_length=200)
+    role: Literal["admin", "viewer"] = "viewer"
+
+
+class IncidentIn(BaseModel):
+    title: str = Field(min_length=3, max_length=200)
+    severity: Literal["Info", "Low", "Medium", "High"] = "Medium"
+    summary: str = Field(default="", max_length=2000)
+    notes: str = Field(default="", max_length=4000)
+    alert_ids: list[int] = Field(default_factory=list)
+
+
+class IncidentUpdateIn(BaseModel):
+    status: Literal["OPEN", "INVESTIGATING", "CONTAINED", "RESOLVED"] | None = None
+    severity: Literal["Info", "Low", "Medium", "High"] | None = None
+    notes: str | None = Field(default=None, max_length=4000)
+
+
+@app.get("/api/auth/status")
+def auth_status(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_session_token: str | None = Header(default=None),
+):
+    with get_connection() as connection:
+        enabled = auth_is_enabled(connection)
+        token = _extract_session_token(request, authorization, x_session_token)
+        session = get_session(connection, token) if enabled else None
+    return {
+        "auth_enabled": enabled,
+        "authenticated": (not enabled) or bool(session),
+        "user": {"username": session["username"], "role": session["role"]} if session else None,
+    }
+
+
+@app.post("/api/auth/setup")
+def auth_setup(payload: AuthCredentialsIn):
+    username = payload.username.strip()
+    with get_connection() as connection:
+        if auth_is_enabled(connection):
+            raise HTTPException(409, "Akun admin awal sudah dibuat. Silakan login.")
+        cursor = connection.execute(
+            "INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
+            (username, hash_password(payload.password), "admin"),
+        )
+        session = create_session(connection, cursor.lastrowid, username, "admin")
+        record_audit(connection, username, "AUTH_SETUP", username, "Admin account initialized")
+    publish_event("auth", f"Mode login multi-user diaktifkan oleh {username}", severity="Info")
+    return session
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: AuthCredentialsIn):
+    username = payload.username.strip()
+    with get_connection() as connection:
+        user = connection.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        if not user or not verify_password(payload.password, user["password_hash"]):
+            raise HTTPException(401, "Username atau password salah")
+        session = create_session(connection, user["id"], user["username"], user["role"])
+        record_audit(connection, user["username"], "LOGIN", user["username"], f"Role: {user['role']}")
+    return session
+
+
+@app.post("/api/auth/logout")
+def auth_logout(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_session_token: str | None = Header(default=None),
+):
+    token = _extract_session_token(request, authorization, x_session_token)
+    if token:
+        with get_connection() as connection:
+            connection.execute("DELETE FROM sessions WHERE token=?", (token,))
+    return {"ok": True}
 
 
 def cloud_sharing_enabled(connection: sqlite3.Connection, resource: str) -> bool:
@@ -1035,12 +1160,14 @@ def scan_registered_website(website_id: int):
     result = scan_website(row["domain"])
     with get_connection() as connection:
         connection.execute(
-            """UPDATE websites SET status=?,ssl_status=?,ssl_expires_at=?,http_status=?,
+            """UPDATE websites SET status=?,ssl_status=?,ssl_expires_at=?,ssl_grade=?,
+               tls_version=?,ssl_cipher=?,ssl_issuer=?,http_status=?,
                response_time_ms=?,domain_expires_at=COALESCE(?,domain_expires_at),
                security_score=?,vulnerability_count=?,last_scan=?,last_error=? WHERE id=?""",
             (result["status"], result["ssl_status"], result["ssl_expires_at"],
-             result["http_status"], result.get("response_time_ms"), result.get("domain_expires_at"),
-             result["security_score"], result["vulnerability_count"],
+             result.get("ssl_grade"), result.get("tls_version"), result.get("ssl_cipher"),
+             result.get("ssl_issuer"), result["http_status"], result.get("response_time_ms"),
+             result.get("domain_expires_at"), result["security_score"], result["vulnerability_count"],
              utc_now(), result["error"], website_id),
         )
         connection.execute(
@@ -1879,6 +2006,190 @@ def executive_pdf_report():
         media_type="application/pdf",
         headers={"Content-Disposition": 'attachment; filename="executive-security-report.pdf"'},
     )
+
+
+@api.get("/host/audit")
+def host_security_audit():
+    return run_host_audit()
+
+
+@api.get("/incidents")
+def list_incidents():
+    with get_connection() as connection:
+        rows = connection.execute("SELECT * FROM incidents ORDER BY id DESC LIMIT 100").fetchall()
+    result = []
+    for r in rows:
+        item = dict(r)
+        try:
+            item["alert_ids"] = json.loads(item.get("alert_ids") or "[]")
+        except json.JSONDecodeError:
+            item["alert_ids"] = []
+        result.append(item)
+    return result
+
+
+@api.post("/incidents")
+def create_incident(payload: IncidentIn, request: Request):
+    actor = getattr(request.state, "actor", "local")
+    with get_connection() as connection:
+        cursor = connection.execute(
+            """INSERT INTO incidents(title,severity,status,summary,notes,alert_ids,created_by)
+               VALUES(?,?,?,?,?,?,?)""",
+            (payload.title.strip(), payload.severity, "OPEN", payload.summary.strip(),
+             payload.notes.strip(), json.dumps(payload.alert_ids), actor),
+        )
+        inc_id = cursor.lastrowid
+        record_audit(connection, actor, "INCIDENT_CREATE", f"incident:{inc_id}", payload.title.strip())
+        row = connection.execute("SELECT * FROM incidents WHERE id=?", (inc_id,)).fetchone()
+    publish_event("incident", f"Incident baru #{inc_id}: {payload.title.strip()}", severity=payload.severity)
+    item = dict(row)
+    item["alert_ids"] = payload.alert_ids
+    return item
+
+
+@api.patch("/incidents/{incident_id}")
+def update_incident(incident_id: int, payload: IncidentUpdateIn, request: Request):
+    actor = getattr(request.state, "actor", "local")
+    with get_connection() as connection:
+        existing = connection.execute("SELECT * FROM incidents WHERE id=?", (incident_id,)).fetchone()
+        if not existing:
+            raise HTTPException(404, "Incident not found")
+        next_status = payload.status or existing["status"]
+        next_sev = payload.severity or existing["severity"]
+        next_notes = payload.notes if payload.notes is not None else existing["notes"]
+        resolved_at = utc_now() if next_status == "RESOLVED" and not existing["resolved_at"] else existing["resolved_at"]
+        connection.execute(
+            """UPDATE incidents SET status=?, severity=?, notes=?, updated_at=CURRENT_TIMESTAMP,
+               resolved_at=? WHERE id=?""",
+            (next_status, next_sev, next_notes, resolved_at, incident_id),
+        )
+        record_audit(connection, actor, "INCIDENT_UPDATE", f"incident:{incident_id}", f"status={next_status}")
+        row = connection.execute("SELECT * FROM incidents WHERE id=?", (incident_id,)).fetchone()
+    publish_event("incident", f"Incident #{incident_id} -> {next_status}", severity=next_sev)
+    item = dict(row)
+    item["alert_ids"] = json.loads(item.get("alert_ids") or "[]")
+    return item
+
+
+@api.get("/incidents/{incident_id}/export")
+def export_incident_forensics(incident_id: int):
+    with get_connection() as connection:
+        inc = connection.execute("SELECT * FROM incidents WHERE id=?", (incident_id,)).fetchone()
+        if not inc:
+            raise HTTPException(404, "Incident not found")
+        alert_ids = json.loads(inc["alert_ids"] or "[]")
+        linked_alerts = []
+        if alert_ids:
+            placeholders = ",".join("?" for _ in alert_ids)
+            linked_alerts = [
+                dict(r)
+                for r in connection.execute(
+                    f"SELECT * FROM alerts WHERE id IN ({placeholders}) ORDER BY id", tuple(alert_ids)
+                ).fetchall()
+            ]
+        network = connection.execute("SELECT * FROM networks ORDER BY id DESC LIMIT 1").fetchone()
+        devices = [_hydrate_device(r) for r in connection.execute("SELECT * FROM devices ORDER BY last_seen DESC LIMIT 50").fetchall()]
+        audit = [
+            dict(r)
+            for r in connection.execute(
+                "SELECT * FROM audit_logs WHERE target=? ORDER BY id DESC LIMIT 50",
+                (f"incident:{incident_id}",),
+            ).fetchall()
+        ]
+    bundle = {
+        "exported_at": utc_now(),
+        "incident": {**dict(inc), "alert_ids": alert_ids},
+        "linked_alerts": linked_alerts,
+        "network_snapshot": dict(network) if network else None,
+        "devices_snapshot": devices,
+        "audit_trail": audit,
+    }
+    return Response(
+        content=json.dumps(bundle, indent=2, default=str),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="incident-{incident_id}-forensics.json"'},
+    )
+
+
+@api.get("/events/recent")
+def recent_events():
+    return get_recent_events(30)
+
+
+@api.get("/events/stream")
+def stream_events():
+    def event_generator():
+        q = subscribe()
+        try:
+            yield ": connected\n\n"
+            while True:
+                try:
+                    event = q.get(timeout=15)
+                    yield format_sse(event)
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+        finally:
+            unsubscribe(q)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@api.get("/auth/users")
+def list_users():
+    with get_connection() as connection:
+        return [
+            dict(r)
+            for r in connection.execute(
+                "SELECT id, username, role, created_at FROM users ORDER BY id"
+            ).fetchall()
+        ]
+
+
+@api.post("/auth/users")
+def create_user(payload: UserCreateIn, request: Request):
+    actor = getattr(request.state, "actor", "local")
+    username = payload.username.strip()
+    with get_connection() as connection:
+        try:
+            cursor = connection.execute(
+                "INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
+                (username, hash_password(payload.password), payload.role),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(409, "Username already exists") from exc
+        record_audit(connection, actor, "USER_CREATE", username, f"Role: {payload.role}")
+    return {"id": cursor.lastrowid, "username": username, "role": payload.role}
+
+
+@api.delete("/auth/users/{user_id}")
+def delete_user(user_id: int, request: Request):
+    actor = getattr(request.state, "actor", "local")
+    with get_connection() as connection:
+        target = connection.execute("SELECT username, role FROM users WHERE id=?", (user_id,)).fetchone()
+        if not target:
+            raise HTTPException(404, "User not found")
+        if target["role"] == "admin":
+            admins = connection.execute("SELECT COUNT(*) AS cnt FROM users WHERE role='admin'").fetchone()["cnt"]
+            if admins <= 1:
+                raise HTTPException(409, "Tidak dapat menghapus admin terakhir")
+        connection.execute("DELETE FROM users WHERE id=?", (user_id,))
+        record_audit(connection, actor, "USER_DELETE", target["username"], f"id={user_id}")
+    return {"ok": True}
+
+
+@api.get("/audit-logs")
+def list_audit_logs(limit: int = Query(100, ge=1, le=500)):
+    with get_connection() as connection:
+        return [
+            dict(r)
+            for r in connection.execute(
+                "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        ]
 
 
 app.include_router(api)

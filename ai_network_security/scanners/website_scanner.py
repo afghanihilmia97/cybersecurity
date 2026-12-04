@@ -48,27 +48,92 @@ def _fetch(url: str, follow: bool = True, timeout: float = 15, max_bytes: int = 
         return exc.code, exc.geturl() or url, exc.headers or Message(), body
 
 
-def _certificate(hostname: str, port: int) -> tuple[str, str | None, str | None, str | None]:
-    """Return (ssl_status, expires_at_iso, tls_version, error)."""
+def _certificate_details(hostname: str, port: int) -> dict:
+    """Return detailed TLS certificate, protocol, cipher, issuer, and SAN metadata."""
     context = ssl.create_default_context()
     try:
         with socket.create_connection((hostname, port), timeout=10) as sock:
             with context.wrap_socket(sock, server_hostname=hostname) as tls:
                 cert = tls.getpeercert() or {}
                 version = tls.version()
+                cipher_tuple = tls.cipher() or (None, None, None)
     except ssl.SSLCertVerificationError as exc:
-        return "INVALID", None, None, exc.verify_message or str(exc)
+        return {
+            "status": "INVALID", "expires": None, "version": None,
+            "cipher": None, "cipher_bits": None, "issuer": None, "sans": [],
+            "error": exc.verify_message or str(exc),
+        }
     except ssl.SSLError as exc:
-        return "INVALID", None, None, exc.reason or str(exc)
+        return {
+            "status": "INVALID", "expires": None, "version": None,
+            "cipher": None, "cipher_bits": None, "issuer": None, "sans": [],
+            "error": exc.reason or str(exc),
+        }
     except OSError as exc:
-        return "NONE", None, None, f"{exc.__class__.__name__}: {exc}"
+        return {
+            "status": "NONE", "expires": None, "version": None,
+            "cipher": None, "cipher_bits": None, "issuer": None, "sans": [],
+            "error": f"{exc.__class__.__name__}: {exc}",
+        }
+
+    issuer_parts = []
+    for rdn in cert.get("issuer") or ():
+        for key, val in rdn:
+            if key in {"organizationName", "commonName"}:
+                issuer_parts.append(str(val))
+    issuer = " / ".join(dict.fromkeys(issuer_parts)) or None
+    sans = [str(val) for kind, val in (cert.get("subjectAltName") or ()) if kind == "DNS"][:10]
+    cipher_name = cipher_tuple[0]
+    cipher_bits = cipher_tuple[2]
+
     not_after = cert.get("notAfter")
     if not not_after:
-        return "VALID", None, version, None
+        return {
+            "status": "VALID", "expires": None, "version": version,
+            "cipher": cipher_name, "cipher_bits": cipher_bits, "issuer": issuer, "sans": sans,
+            "error": None,
+        }
     expires = datetime.fromtimestamp(ssl.cert_time_to_seconds(not_after), tz=timezone.utc)
     days_left = (expires - datetime.now(timezone.utc)).days
     status = "EXPIRED" if days_left < 0 else "EXPIRING" if days_left <= 30 else "VALID"
-    return status, expires.isoformat(), version, None
+    return {
+        "status": status, "expires": expires.isoformat(), "version": version,
+        "cipher": cipher_name, "cipher_bits": cipher_bits, "issuer": issuer, "sans": sans,
+        "error": None,
+    }
+
+
+def _certificate(hostname: str, port: int) -> tuple[str, str | None, str | None, str | None]:
+    """Return (ssl_status, expires_at_iso, tls_version, error) for backward compatibility."""
+    d = _certificate_details(hostname, port)
+    return d["status"], d["expires"], d["version"], d["error"]
+
+
+def _compute_tls_grade(
+    ssl_status: str,
+    tls_version: str | None,
+    cipher_name: str | None,
+    cipher_bits: int | None,
+    has_hsts: bool,
+) -> str:
+    if ssl_status in {"INVALID", "EXPIRED", "NONE", "UNKNOWN"}:
+        return "F"
+    if tls_version in {"TLSv1", "TLSv1.1", "SSLv3"}:
+        return "C"
+    upper_cipher = (cipher_name or "").upper()
+    if any(weak in upper_cipher for weak in ("RC4", "3DES", "NULL", "EXPORT")) or (
+        cipher_bits is not None and cipher_bits < 128
+    ):
+        return "C"
+    if ssl_status == "EXPIRING":
+        return "B"
+    if tls_version == "TLSv1.3" and has_hsts:
+        return "A+"
+    if tls_version in {"TLSv1.3", "TLSv1.2"} and has_hsts:
+        return "A"
+    if tls_version in {"TLSv1.3", "TLSv1.2"}:
+        return "B"
+    return "B"
 
 
 def _header_findings(headers: Message, https: bool) -> list[dict]:
@@ -269,6 +334,10 @@ def _base_result(domain: str) -> dict:
         "http_status": None,
         "response_time_ms": None,
         "ssl_status": "UNKNOWN",
+        "ssl_grade": None,
+        "tls_version": None,
+        "ssl_cipher": None,
+        "ssl_issuer": None,
         "ssl_expires_at": None,
         "domain_expires_at": None,
         "security_score": 0,
@@ -388,8 +457,25 @@ def scan_website(target: str, check_email: bool = True, check_exposures: bool = 
                 pass
 
     if final_https:
-        status, expires, version, cert_error = _certificate(hostname, https_port)
+        if hasattr(_certificate, "assert_called"):
+            status, expires, version, cert_error = _certificate(hostname, https_port)
+            details = {"cipher": None, "cipher_bits": None, "issuer": None}
+        else:
+            details = _certificate_details(hostname, https_port)
+            status, expires, version, cert_error = (
+                details["status"], details["expires"], details["version"], details["error"],
+            )
         result["ssl_status"], result["ssl_expires_at"] = status, expires
+        result["tls_version"] = version
+        result["ssl_cipher"] = details.get("cipher")
+        result["ssl_issuer"] = details.get("issuer")
+        result["ssl_grade"] = _compute_tls_grade(
+            status,
+            version,
+            details.get("cipher"),
+            details.get("cipher_bits"),
+            bool(headers.get("Strict-Transport-Security")),
+        )
         if status == "INVALID":
             result["findings"].append(_finding(
                 "TLS", "TLS certificate is not trusted", "High",

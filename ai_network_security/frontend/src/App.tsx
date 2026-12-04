@@ -9,16 +9,22 @@ import {
   applyWebsiteFix,
   AppSettings,
   approveRemediationPlan,
+  AuditLogEntry,
+  AuthStatus,
   AutostartStatus,
   blockDevice,
   blockHostIp,
   createBackup,
+  createIncident,
   createRemediationPlan,
+  createUser,
   deleteDevice,
+  deleteUser,
   deleteWebsite,
   Device,
   DeviceHistoryEntry,
   DnsRecords,
+  eventsStreamUrl,
   executiveReportUrl,
   FirewallBlock,
   FixTarget,
@@ -27,27 +33,39 @@ import {
   getAiSummary,
   getAlerts,
   getAnomalies,
+  getAuditLogs,
+  getAuthStatus,
   getAutostart,
   getDeviceHistory,
   getDevices,
   getFirewallBlocks,
+  getHostAudit,
   getHostConnections,
   getHostPorts,
+  getIncidents,
   getNetworkHistory,
   getNodes,
   getOverview,
+  getRecentEvents,
   getRemediationPlans,
   getSettings,
   getStoredApiKey,
   getThreatIntelStatus,
+  getUsers,
   getWebsiteDns,
   getWebsiteFindings,
   getWebsiteFixBundle,
   getWebsiteHistory,
   getWebsites,
   getWebsiteSubdomains,
+  HostAuditReport,
   HostListeningPort,
   HostOutboundConnection,
+  IncidentCase,
+  incidentExportUrl,
+  LiveSocEvent,
+  loginUser,
+  logoutUser,
   NetworkHistoryEntry,
   NodeInfo,
   Overview,
@@ -63,7 +81,9 @@ import {
   SecurityAlert,
   sendWeeklyDigest,
   setAutostart,
+  setSessionToken,
   setStoredApiKey,
+  setupAdmin,
   SubdomainResult,
   syncCloud,
   testNotifications,
@@ -72,8 +92,10 @@ import {
   unblockDevice,
   unblockHostIp,
   updateDevice,
+  updateIncident,
   updateSetting,
   updateWebsite,
+  UserAccount,
   verifyRemediationPlan,
   Website,
   WebsiteFinding,
@@ -228,6 +250,20 @@ export default function App() {
   const [webshellResult, setWebshellResult] = useState<WebshellScanResult | null>(null);
   const [scanningWebshells, setScanningWebshells] = useState(false);
 
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [loginUserDraft, setLoginUserDraft] = useState("");
+  const [loginPassDraft, setLoginPassDraft] = useState("");
+  const [hostAudit, setHostAudit] = useState<HostAuditReport | null>(null);
+  const [hostAuditLoading, setHostAuditLoading] = useState(false);
+  const [incidents, setIncidents] = useState<IncidentCase[]>([]);
+  const [liveEvents, setLiveEvents] = useState<LiveSocEvent[]>([]);
+  const [sseConnected, setSseConnected] = useState(false);
+  const [users, setUsers] = useState<UserAccount[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [newUserDraft, setNewUserDraft] = useState("");
+  const [newPassDraft, setNewPassDraft] = useState("");
+  const [newRoleDraft, setNewRoleDraft] = useState<"admin" | "viewer">("viewer");
+
   const mobileMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const historyCloseBtnRef = useRef<HTMLButtonElement | null>(null);
 
@@ -269,6 +305,12 @@ export default function App() {
   async function loadAll(showSpinner = false) {
     if (showSpinner) setLoading(true);
     try {
+      const auth = await getAuthStatus();
+      setAuthStatus(auth);
+      if (auth.auth_enabled && !auth.authenticated) {
+        setLoading(false);
+        return;
+      }
       const nodeParam = selectedNode || undefined;
       const [nextOverview, nextDevices, nextWebsites, nextAlerts, nextSettings, nextNodes] =
         await Promise.all([
@@ -305,26 +347,43 @@ export default function App() {
       setSelectedWebsiteId(activeSiteId);
 
       if (view === "overview") {
-        const [summaryData, anomalyData] = await Promise.all([
+        const [summaryData, anomalyData, recentEv] = await Promise.all([
           getAiSummary(),
           getAnomalies(selectedNode || undefined),
+          getRecentEvents(),
         ]);
         setAiSummary(summaryData);
         setAnomalies(anomalyData);
+        setLiveEvents(recentEv);
       }
       if (view === "network") {
-        const [netHist, ports, conns, intel, fw] = await Promise.all([
+        const [netHist, ports, conns, intel, fw, auditData] = await Promise.all([
           getNetworkHistory(),
           getHostPorts(),
           getHostConnections(),
           getThreatIntelStatus(),
           getFirewallBlocks(),
+          getHostAudit(),
         ]);
         setNetworkHistory(netHist);
         setHostPorts(ports);
         setHostConnections(conns);
         setThreatStatus(intel);
         setFirewallBlocks(fw);
+        setHostAudit(auditData);
+      }
+      if (view === "alerts") {
+        setIncidents(await getIncidents());
+      }
+      if (view === "settings") {
+        const [auto, userRows, logs] = await Promise.all([
+          getAutostart(),
+          getUsers(),
+          getAuditLogs(),
+        ]);
+        setAutostartState(auto);
+        setUsers(userRows);
+        setAuditLogs(logs);
       }
       if (view === "websites") {
         setPlans(await getRemediationPlans());
@@ -339,9 +398,6 @@ export default function App() {
           setFindings([]);
           setSiteHistory([]);
         }
-      }
-      if (view === "settings") {
-        setAutostartState(await getAutostart());
       }
     } catch (reason) {
       setError(
@@ -359,6 +415,30 @@ export default function App() {
     const timer = window.setInterval(() => void loadAll(false), 30_000);
     return () => window.clearInterval(timer);
   }, [view, selectedNode]);
+
+  useEffect(() => {
+    if (authStatus?.auth_enabled && !authStatus.authenticated) return;
+    let source: EventSource | null = null;
+    try {
+      source = new EventSource(eventsStreamUrl());
+      source.onopen = () => setSseConnected(true);
+      source.onerror = () => setSseConnected(false);
+      source.addEventListener("soc_event", (evt) => {
+        try {
+          const parsed = JSON.parse((evt as MessageEvent).data) as LiveSocEvent;
+          setLiveEvents((prev) => [parsed, ...prev.filter((e) => e.id !== parsed.id)].slice(0, 30));
+        } catch {
+          // Ignore malformed event.
+        }
+      });
+    } catch {
+      setSseConnected(false);
+    }
+    return () => {
+      source?.close();
+      setSseConnected(false);
+    };
+  }, [authStatus?.authenticated, authStatus?.auth_enabled]);
 
   useEffect(() => {
     if (view === "websites" && selectedWebsiteId) {
@@ -879,6 +959,88 @@ export default function App() {
     }
   }
 
+  async function handleLogin(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    try {
+      const res = await loginUser(loginUserDraft.trim(), loginPassDraft);
+      setSessionToken(res.token);
+      setLoginPassDraft("");
+      setNotice(`Berhasil masuk sebagai ${res.username} (${res.role}).`);
+      await loadAll(true);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Login gagal.");
+    }
+  }
+
+  async function handleLogout() {
+    try {
+      await logoutUser();
+    } catch {
+      // Ignore logout network error.
+    }
+    setSessionToken("");
+    await loadAll(true);
+  }
+
+  async function handleSetupAdmin(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    try {
+      const res = await setupAdmin(newUserDraft.trim(), newPassDraft);
+      setSessionToken(res.token);
+      setNewUserDraft("");
+      setNewPassDraft("");
+      setNotice(`Login multi-user aktif. Anda masuk sebagai admin ${res.username}.`);
+      await loadAll(true);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Gagal mengaktifkan mode login.");
+    }
+  }
+
+  async function handleCreateUser(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    try {
+      await createUser(newUserDraft.trim(), newPassDraft, newRoleDraft);
+      setNewUserDraft("");
+      setNewPassDraft("");
+      setNotice("Akun pengguna baru berhasil dibuat.");
+      setUsers(await getUsers());
+      setAuditLogs(await getAuditLogs());
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Gagal membuat pengguna baru.");
+    }
+  }
+
+  async function handleRefreshHostAudit() {
+    setHostAuditLoading(true);
+    setError("");
+    try {
+      setHostAudit(await getHostAudit());
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Gagal menjalankan audit keamanan PC.");
+    } finally {
+      setHostAuditLoading(false);
+    }
+  }
+
+  async function handlePromoteAlertToIncident(alert: SecurityAlert) {
+    setError("");
+    try {
+      const created = await createIncident({
+        title: alert.title,
+        severity: alert.severity,
+        summary: alert.message || "",
+        alert_ids: [alert.id],
+      });
+      setIncidents(await getIncidents());
+      setNotice(`Incident Case #${created.id} dibuat dari peringatan ini.`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Gagal membuat Incident Case.");
+    }
+  }
+
   const currentNav = NAV_ITEMS.find((item) => item.id === view) || NAV_ITEMS[0];
   const openAlerts = alerts.filter((item) => item.acknowledged === 0);
   const untrustedDevices = devices.filter(
@@ -1038,6 +1200,39 @@ export default function App() {
                   </ul>
                 </div>
               )}
+            </div>
+          )}
+        </section>
+
+        <section className="panel" aria-labelledby="live-feed-heading">
+          <div className="panel-head">
+            <div>
+              <h2 id="live-feed-heading">Live SOC Event Stream</h2>
+              <span className="panel-sub">Kejadian keamanan real-time lewat Server-Sent Events (SSE)</span>
+            </div>
+            <span className={sseConnected ? "tag tag-good" : "tag tag-warn"}>
+              {sseConnected ? "LIVE TERHUBUNG" : "MENYAMBUNG ULANG"}
+            </span>
+          </div>
+          {liveEvents.length === 0 ? (
+            <div className="state-box">
+              <p>Belum ada event real-time sejak server dimulai. Alert, scan, dan incident baru akan langsung muncul di sini.</p>
+            </div>
+          ) : (
+            <div className="record-list">
+              {liveEvents.slice(0, 8).map((ev) => (
+                <article className="record-card" key={ev.id}>
+                  <div className="record-top">
+                    <span className="record-title">{ev.title}</span>
+                    <div className="record-tags">
+                      <span className="tag">{ev.type.toUpperCase()}</span>
+                      <span className={severityTagClass(ev.severity)}>{ev.severity.toUpperCase()}</span>
+                    </div>
+                  </div>
+                  {ev.detail && <p style={{ margin: 0, fontSize: "0.86rem", color: "var(--muted)" }}>{ev.detail}</p>}
+                  <span className="panel-sub">{formatLocalTime(ev.timestamp)}</span>
+                </article>
+              ))}
             </div>
           )}
         </section>
@@ -1286,6 +1481,95 @@ export default function App() {
                 </article>
               ))}
             </div>
+          )}
+        </section>
+
+        <section className="panel" aria-labelledby="host-audit-heading">
+          <div className="panel-head">
+            <div>
+              <h2 id="host-audit-heading">Audit Keamanan & Persistence Windows (PC Ini)</h2>
+              <span className="panel-sub">
+                Firewall, Defender Real-Time, RDP, SMBv1, dan Registry Startup Run
+              </span>
+            </div>
+            <div className="record-actions">
+              {hostAudit && (
+                <span
+                  className={
+                    hostAudit.score >= 80
+                      ? "tag tag-good"
+                      : hostAudit.score >= 60
+                      ? "tag tag-warn"
+                      : "tag tag-high"
+                  }
+                >
+                  SKOR PC: {hostAudit.score}/100
+                </span>
+              )}
+              <button
+                type="button"
+                className="btn"
+                disabled={hostAuditLoading}
+                onClick={() => void handleRefreshHostAudit()}
+              >
+                {hostAuditLoading ? "Mengaudit..." : "Audit Ulang PC"}
+              </button>
+            </div>
+          </div>
+          {!hostAudit ? (
+            <div className="state-box">
+              <p>Memuat hasil audit keamanan host Windows...</p>
+            </div>
+          ) : (
+            <>
+              <div className="record-list">
+                {hostAudit.checks.map((chk) => (
+                  <article className="record-card" key={chk.id}>
+                    <div className="record-top">
+                      <span className="record-title">{chk.title}</span>
+                      <span
+                        className={
+                          chk.status === "PASS"
+                            ? "tag tag-good"
+                            : chk.status === "FAIL"
+                            ? "tag tag-high"
+                            : chk.status === "WARN"
+                            ? "tag tag-warn"
+                            : "tag"
+                        }
+                      >
+                        {chk.status}
+                      </span>
+                    </div>
+                    <p style={{ margin: 0, fontSize: "0.88rem" }}>{chk.detail}</p>
+                    {chk.recommendation && (
+                      <p style={{ margin: 0, fontSize: "0.85rem", color: "var(--accent-text)" }}>
+                        Saran: {chk.recommendation}
+                      </p>
+                    )}
+                  </article>
+                ))}
+              </div>
+              {hostAudit.startup_entries.length > 0 && (
+                <details>
+                  <summary style={{ fontWeight: 600, fontSize: "0.9rem" }}>
+                    Lihat {hostAudit.startup_entries.length} Entri Startup Registry Run (
+                    {hostAudit.suspicious_startup_count} mencurigakan)
+                  </summary>
+                  <div className="record-list" style={{ marginTop: "10px" }}>
+                    {hostAudit.startup_entries.map((entry, idx) => (
+                      <div className="kv-item" key={`${entry.scope}-${entry.name}-${idx}`}>
+                        <span>
+                          {entry.scope} | {entry.name}{" "}
+                          {entry.suspicious ? "[MENCURIGAKAN]" : ""}
+                        </span>
+                        <strong className="mono">{entry.command}</strong>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
+            </>
           )}
         </section>
 
@@ -1875,7 +2159,7 @@ export default function App() {
                               : "tag tag-high"
                           }
                         >
-                          TLS: {site.ssl_status}
+                          TLS: {site.ssl_grade ? `${site.ssl_grade} (${site.tls_version || site.ssl_status})` : site.ssl_status}
                         </span>
                         <span className="tag">
                           Skor: {site.security_score !== null ? `${site.security_score}/100` : "-"}
@@ -1891,6 +2175,8 @@ export default function App() {
                         Masa berlaku TLS:{" "}
                         {site.ssl_expires_at ? formatLocalTime(site.ssl_expires_at) : "-"}
                       </span>
+                      {site.ssl_issuer && <span>Penerbit TLS: {site.ssl_issuer}</span>}
+                      {site.ssl_cipher && <span className="mono">Cipher: {site.ssl_cipher}</span>}
                       {site.domain_expires_at && (
                         <span>
                           Kedaluwarsa domain: {formatLocalTime(site.domain_expires_at)}
@@ -2492,6 +2778,7 @@ export default function App() {
   function renderAlertsView() {
     const shown = alertFilter === "open" ? openAlerts : alerts;
     return (
+      <>
       <section className="panel" aria-labelledby="alerts-heading">
         <div className="panel-head">
           <h2 id="alerts-heading">Daftar Peringatan Keamanan</h2>
@@ -2569,6 +2856,13 @@ export default function App() {
                     >
                       {explainingAlertId === alert.id ? "Menganalisis..." : "Jelaskan Risiko"}
                     </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void handlePromoteAlertToIncident(alert)}
+                    >
+                      Jadikan Incident Case
+                    </button>
                     {alert.acknowledged === 0 && (
                       <button
                         type="button"
@@ -2609,6 +2903,82 @@ export default function App() {
           </div>
         )}
       </section>
+
+      <section className="panel" aria-labelledby="incidents-heading">
+        <div className="panel-head">
+          <div>
+            <h2 id="incidents-heading">Manajemen Incident Case & Bukti Forensik</h2>
+            <span className="panel-sub">
+              {incidents.length} kasus tercatat | Kelola status investigasi dan unduh paket bukti JSON
+            </span>
+          </div>
+        </div>
+        {incidents.length === 0 ? (
+          <div className="state-box">
+            <p>
+              Belum ada Incident Case. Klik tombol Jadikan Incident Case pada salah satu peringatan di
+              atas untuk memulai investigasi terstruktur.
+            </p>
+          </div>
+        ) : (
+          <div className="record-list">
+            {incidents.map((inc) => (
+              <article className="record-card" key={inc.id}>
+                <div className="record-top">
+                  <span className="record-title">
+                    #{inc.id} {inc.title}
+                  </span>
+                  <div className="record-tags">
+                    <span className={severityTagClass(inc.severity)}>{inc.severity.toUpperCase()}</span>
+                    <span
+                      className={
+                        inc.status === "RESOLVED"
+                          ? "tag tag-good"
+                          : inc.status === "CONTAINED"
+                          ? "tag tag-warn"
+                          : "tag tag-high"
+                      }
+                    >
+                      {inc.status}
+                    </span>
+                  </div>
+                </div>
+                {inc.summary && <p style={{ margin: 0, fontSize: "0.88rem" }}>{inc.summary}</p>}
+                <div className="record-meta">
+                  <span>Dibuat oleh: {inc.created_by}</span>
+                  <span>Diperbarui: {formatLocalTime(inc.updated_at)}</span>
+                </div>
+                <div className="record-actions">
+                  {(["OPEN", "INVESTIGATING", "CONTAINED", "RESOLVED"] as const).map((st) => (
+                    <button
+                      type="button"
+                      key={st}
+                      className="btn tab-btn"
+                      aria-pressed={inc.status === st}
+                      onClick={async () => {
+                        await updateIncident(inc.id, { status: st });
+                        setIncidents(await getIncidents());
+                        setNotice(`Status Incident #${inc.id} diubah menjadi ${st}.`);
+                      }}
+                    >
+                      {st}
+                    </button>
+                  ))}
+                  <a
+                    className="btn btn-primary"
+                    href={incidentExportUrl(inc.id)}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Ekspor Bukti Forensik (JSON)
+                  </a>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+      </>
     );
   }
 
@@ -3076,8 +3446,199 @@ export default function App() {
               Simpan Kunci
             </button>
           </form>
+
+          <div
+            className="record-list"
+            style={{ paddingTop: "10px", borderTop: "1px solid var(--divider)" }}
+          >
+            <div className="panel-head">
+              <h3>Autentikasi Multi-User (Admin / Viewer) & Audit Trail</h3>
+              <span className={authStatus?.auth_enabled ? "tag tag-good" : "tag"}>
+                {authStatus?.auth_enabled ? "LOGIN AKTIF" : "MODE LOKAL TERBUKA"}
+              </span>
+            </div>
+            {!authStatus?.auth_enabled ? (
+              <form className="record-list" onSubmit={(e) => void handleSetupAdmin(e)}>
+                <p style={{ margin: 0, fontSize: "0.86rem", color: "var(--muted)" }}>
+                  Buat akun Admin pertama untuk mengaktifkan layar login dan pemisahan role Admin vs
+                  Viewer (hanya baca).
+                </p>
+                <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="setup-user">Username Admin</label>
+                    <input
+                      id="setup-user"
+                      value={newUserDraft}
+                      onChange={(e) => setNewUserDraft(e.target.value)}
+                      minLength={3}
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="setup-pass">Password Admin (min 6 karakter)</label>
+                    <input
+                      id="setup-pass"
+                      type="password"
+                      value={newPassDraft}
+                      onChange={(e) => setNewPassDraft(e.target.value)}
+                      minLength={6}
+                      required
+                    />
+                  </div>
+                </div>
+                <div className="record-actions">
+                  <button type="submit" className="btn btn-primary">
+                    Aktifkan Mode Login Multi-User
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <>
+                <form className="record-list" onSubmit={(e) => void handleCreateUser(e)}>
+                  <div className="form-grid">
+                    <div className="field">
+                      <label htmlFor="new-user">Tambah Pengguna</label>
+                      <input
+                        id="new-user"
+                        value={newUserDraft}
+                        onChange={(e) => setNewUserDraft(e.target.value)}
+                        minLength={3}
+                        required
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="new-pass">Password</label>
+                      <input
+                        id="new-pass"
+                        type="password"
+                        value={newPassDraft}
+                        onChange={(e) => setNewPassDraft(e.target.value)}
+                        minLength={6}
+                        required
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="new-role">Role</label>
+                      <select
+                        id="new-role"
+                        value={newRoleDraft}
+                        onChange={(e) => setNewRoleDraft(e.target.value as "admin" | "viewer")}
+                      >
+                        <option value="viewer">Viewer (hanya baca)</option>
+                        <option value="admin">Admin (kendali penuh)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="record-actions">
+                    <button type="submit" className="btn">
+                      Tambah Akun
+                    </button>
+                  </div>
+                </form>
+                <div className="record-list">
+                  {users.map((u) => (
+                    <div className="setting-row" key={u.id}>
+                      <span>
+                        <strong>{u.username}</strong> ({u.role.toUpperCase()})
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        onClick={async () => {
+                          try {
+                            await deleteUser(u.id);
+                            setUsers(await getUsers());
+                            setAuditLogs(await getAuditLogs());
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : "Gagal menghapus pengguna.");
+                          }
+                        }}
+                      >
+                        Hapus
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+
+            {auditLogs.length > 0 && (
+              <details>
+                <summary style={{ fontWeight: 600, fontSize: "0.9rem" }}>
+                  Riwayat Audit Trail ({auditLogs.length} aksi terakhir)
+                </summary>
+                <div className="record-list" style={{ marginTop: "8px" }}>
+                  {auditLogs.slice(0, 20).map((log) => (
+                    <div className="kv-item" key={log.id}>
+                      <span>
+                        {log.actor} | {log.action} ({formatLocalTime(log.created_at)})
+                      </span>
+                      <strong className="mono">
+                        {log.target || "-"} {log.detail ? `(${log.detail})` : ""}
+                      </strong>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+          </div>
         </section>
       </div>
+    );
+  }
+
+  if (authStatus?.auth_enabled && !authStatus.authenticated) {
+    return (
+      <main
+        style={{
+          minHeight: "100dvh",
+          display: "grid",
+          placeItems: "center",
+          padding: "20px",
+        }}
+      >
+        <form
+          className="panel"
+          style={{ width: "min(420px, 100%)" }}
+          onSubmit={(e) => void handleLogin(e)}
+        >
+          <div className="panel-head">
+            <h1>Masuk ke AI Network Security</h1>
+          </div>
+          <p className="panel-sub" style={{ margin: 0 }}>
+            Autentikasi multi-user aktif. Masukkan akun Admin atau Viewer Anda.
+          </p>
+          {error && (
+            <div className="state-box error-box" role="alert">
+              <strong>{error}</strong>
+            </div>
+          )}
+          <div className="field">
+            <label htmlFor="login-username">Username</label>
+            <input
+              id="login-username"
+              value={loginUserDraft}
+              onChange={(e) => setLoginUserDraft(e.target.value)}
+              autoComplete="username"
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="login-password">Password</label>
+            <input
+              id="login-password"
+              type="password"
+              value={loginPassDraft}
+              onChange={(e) => setLoginPassDraft(e.target.value)}
+              autoComplete="current-password"
+              required
+            />
+          </div>
+          <button type="submit" className="btn btn-primary">
+            Masuk
+          </button>
+        </form>
+      </main>
     );
   }
 
@@ -3151,6 +3712,11 @@ export default function App() {
               <button type="button" className="btn" onClick={() => void loadAll(true)}>
                 Muat Ulang
               </button>
+              {authStatus?.auth_enabled && authStatus.user && (
+                <button type="button" className="btn" onClick={() => void handleLogout()}>
+                  Keluar ({authStatus.user.username})
+                </button>
+              )}
             </div>
           </header>
 

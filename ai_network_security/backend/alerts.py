@@ -1,6 +1,7 @@
 import os
 import sqlite3
 
+from backend.event_bus import publish_event
 from backend.notifier import notify_async
 
 SEVERITY_ORDER = {"Info": 0, "Low": 1, "Medium": 2, "High": 3}
@@ -38,6 +39,7 @@ def raise_alert(
         "INSERT INTO alerts(category,severity,title,message,dedup_key) VALUES(?,?,?,?,?)",
         (category, severity, title, message, dedup_key),
     )
+    publish_event("alert", title, severity=severity, detail=message[:200])
     cfg = _notification_config(connection)
     enabled = cfg.get("notifications_enabled", "true").lower() not in {"false", "0", "no"}
     min_level = cfg.get("notify_min_severity") or os.getenv("AI_SECURITY_NOTIFY_MIN", "Medium")
