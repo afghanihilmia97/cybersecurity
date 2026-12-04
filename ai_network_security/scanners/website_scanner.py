@@ -381,6 +381,11 @@ def scan_website(target: str, check_email: bool = True, check_exposures: bool = 
         result["findings"].extend(_check_exposed_files(base_origin))
         if html_text:
             result["findings"].extend(_check_wordpress_findings(base_origin, html_text))
+            try:
+                from .integrity_scanner import scan_public_js_and_spam
+                result["findings"].extend(scan_public_js_and_spam(final_url, html_text))
+            except ImportError:
+                pass
 
     if final_https:
         status, expires, version, cert_error = _certificate(hostname, https_port)

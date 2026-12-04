@@ -1,6 +1,7 @@
 import argparse
 import logging
 import os
+import socket
 import time
 from urllib.parse import urlparse
 
@@ -32,8 +33,14 @@ def _remote_settings(session: requests.Session, base: str) -> dict:
     return {}
 
 
-def run_once(api_url: str, api_key: str | None = None, force_port_scan: bool = False) -> dict:
+def run_once(
+    api_url: str,
+    api_key: str | None = None,
+    force_port_scan: bool = False,
+    node_name: str | None = None,
+) -> dict:
     base = api_url.rstrip("/")
+    resolved_node = (node_name or os.getenv("AI_SECURITY_NODE_NAME") or socket.gethostname() or "Default").strip()
     session = _session_for(base, api_key or os.getenv("AI_SECURITY_API_KEY"))
     settings = _remote_settings(session, base)
     if str(settings.get("monitoring_enabled", "true")).lower() == "false":
@@ -42,6 +49,7 @@ def run_once(api_url: str, api_key: str | None = None, force_port_scan: bool = F
 
     scan_ports = force_port_scan or str(settings.get("port_scan_enabled", "false")).lower() == "true"
     network = get_wifi_info()
+    network["node_name"] = resolved_node
     session.post(f"{base}/api/networks", json=network, timeout=10).raise_for_status()
 
     discovered: list[dict] = []
@@ -53,6 +61,7 @@ def run_once(api_url: str, api_key: str | None = None, force_port_scan: bool = F
             scan_ports=scan_ports,
         )
         scan_payload = {
+            "node_name": resolved_node,
             "ssid": network.get("ssid"),
             "bssid": network.get("bssid"),
             "gateway": network.get("gateway"),
@@ -66,12 +75,13 @@ def run_once(api_url: str, api_key: str | None = None, force_port_scan: bool = F
         ).raise_for_status()
 
     log.info(
-        "Reported %s (%s) with %d active devices",
+        "[%s] Reported %s (%s) with %d active devices",
+        resolved_node,
         network.get("ssid") or network.get("interface_name") or "offline",
         network["status"],
         len(discovered),
     )
-    return {"network": network, "devices": len(discovered)}
+    return {"node_name": resolved_node, "network": network, "devices": len(discovered)}
 
 
 def main() -> None:
@@ -83,19 +93,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Local network & Wi-Fi security agent")
     parser.add_argument("--api-url", default=os.getenv("AI_SECURITY_API_URL", "http://127.0.0.1:8000"))
     parser.add_argument("--api-key", default=os.getenv("AI_SECURITY_API_KEY"))
+    parser.add_argument("--node", default=os.getenv("AI_SECURITY_NODE_NAME", socket.gethostname()))
     parser.add_argument("--interval", type=int, default=30)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--scan-ports", action="store_true")
     args = parser.parse_args()
 
     if args.once:
-        run_once(args.api_url, args.api_key, force_port_scan=args.scan_ports)
+        run_once(args.api_url, args.api_key, force_port_scan=args.scan_ports, node_name=args.node)
         return
 
-    log.info("Starting agent loop against %s every %ds", args.api_url, args.interval)
+    log.info("Starting agent loop (%s) against %s every %ds", args.node, args.api_url, args.interval)
     while True:
         try:
-            run_once(args.api_url, args.api_key, force_port_scan=args.scan_ports)
+            run_once(args.api_url, args.api_key, force_port_scan=args.scan_ports, node_name=args.node)
         except requests.RequestException as exc:
             log.warning("API communication failed: %s", exc)
         except Exception:

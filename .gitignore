@@ -14,6 +14,7 @@ ai_network_security/database/*.db
 ai_network_security/database/*.db-shm
 ai_network_security/database/*.db-wal
 ai_network_security/database/backups/
+ai_network_security/database/threat_intel_cache.json
 ai_network_security/frontend/node_modules/
 ai_network_security/frontend/dist/
 ai_network_security/frontend/*.tsbuildinfo

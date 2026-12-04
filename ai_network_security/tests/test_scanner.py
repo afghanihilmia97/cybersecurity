@@ -98,6 +98,22 @@ def test_wordpress_passive_checks_and_remediator_rules():
     assert "/wp/v2/users" in wp_plugin["content"]
 
 
+def test_integrity_scanner_detects_webshell_and_spam_and_secrets():
+    from scanners.integrity_scanner import analyze_php_content, scan_public_js_and_spam
+
+    hits = analyze_php_content(
+        "/public_html/wp-content/uploads/shell.php",
+        "<?php eval(base64_decode($_POST['cmd'])); ?>",
+    )
+    assert len(hits) >= 1 and hits[0]["severity"] == "High"
+
+    html = "<html><body>Promo slot gacor maxwin AKIA1234567890ABCDEF</body></html>"
+    findings = scan_public_js_and_spam("https://victim.test/", html, max_scripts=0)
+    titles = {f["title"] for f in findings}
+    assert any("spam/gambling" in t.lower() for t in titles)
+    assert any("aws access key" in t.lower() for t in titles)
+
+
 def test_change_detector_ignores_dynamic_tokens_and_advances_baseline():
     html_a = '<html><script>window.t=1;</script><input type="hidden" name="csrf" value="111"><p>Hello</p></html>'
     html_b = '<html><script>window.t=2;</script><input type="hidden" name="csrf" value="999"><p>Hello</p></html>'

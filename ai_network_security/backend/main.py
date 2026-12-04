@@ -32,17 +32,23 @@ from agent.network_discovery import (
 from agent.wifi_monitor import get_wifi_info
 from backend.ai_assistant import analyze_security_posture, draft_remediation, explain_alert
 from backend.alerts import raise_alert
+from backend.anomaly_engine import detect_network_anomalies
 from backend.cloud_sync import cloud_configured, enqueue, sync_pending
 from backend.database import (
     UNKNOWN_MAC, backup_database, get_connection, init_db, purge_old_data, utc_now,
+)
+from backend.host_firewall import (
+    apply_windows_firewall_block, remove_windows_firewall_block, validate_block_ip,
 )
 from backend.notifier import send_telegram, send_webhook, show_desktop_notification
 from backend.remediator import (
     FixTarget, apply_htaccess_remote, generate_fix_bundle, restore_htaccess_remote,
 )
 from backend.router_control import router_block_device
+from backend.threat_intel import check_ip_threat, get_threat_intel_status, refresh_threat_feeds
 from scanners.change_detector import compare_baseline
 from scanners.domain_intel import discover_subdomains
+from scanners.integrity_scanner import scan_remote_webshells
 from scanners.website_scanner import scan_website
 
 log = logging.getLogger("backend")
@@ -185,6 +191,7 @@ class NetworkIn(BaseModel):
     authentication: str | None = None
     cipher: str | None = None
     signal: str | None = None
+    node_name: str = "Default"
 
 
 class DeviceIn(BaseModel):
@@ -199,9 +206,11 @@ class DeviceIn(BaseModel):
     custom_name: str | None = None
     trusted: bool | None = None
     open_ports: list[dict] | None = None
+    node_name: str = "Default"
 
 
 class DeviceScanIn(BaseModel):
+    node_name: str = "Default"
     ssid: str | None = None
     bssid: str | None = None
     gateway: str | None = None
@@ -253,6 +262,20 @@ class ApplyFixIn(BaseModel):
     password: str = Field(min_length=1, max_length=500)
     remote_path: str = Field(default="/public_html/.htaccess", min_length=1, max_length=500)
     auto_rollback: bool = True
+
+
+class FirewallBlockIn(BaseModel):
+    ip: str = Field(min_length=3, max_length=64)
+    reason: str = Field(default="Manual quarantine from dashboard", max_length=200)
+
+
+class WebshellScanIn(BaseModel):
+    protocol: Literal["ftps", "ftp", "sftp"] = "ftps"
+    host: str = Field(min_length=1, max_length=253)
+    port: int = Field(default=21, ge=1, le=65535)
+    username: str = Field(min_length=1, max_length=200)
+    password: str = Field(min_length=1, max_length=500)
+    root_path: str = Field(default="/public_html", min_length=1, max_length=500)
 
 
 def _network_key(data: dict) -> str:
@@ -309,20 +332,73 @@ def _network_change_alerts(connection: sqlite3.Connection, previous: sqlite3.Row
                     dedup_key=f"gateway-mac:{key}:{data['gateway_mac']}")
 
 
-@api.get("/overview")
-def overview():
+@api.get("/nodes")
+def list_nodes():
     with get_connection() as connection:
-        network = connection.execute("SELECT * FROM networks ORDER BY id DESC LIMIT 1").fetchone()
+        rows = connection.execute(
+            """SELECT COALESCE(node_name, 'Default') AS node_name,
+                      MAX(COALESCE(last_seen, changed_at)) AS last_seen,
+                      COUNT(*) AS snapshots
+               FROM networks
+               GROUP BY COALESCE(node_name, 'Default')
+               ORDER BY last_seen DESC"""
+        ).fetchall()
+        nodes = []
+        for row in rows:
+            name = row["node_name"]
+            latest = connection.execute(
+                "SELECT status, ssid, gateway, local_ip FROM networks "
+                "WHERE COALESCE(node_name,'Default')=? ORDER BY id DESC LIMIT 1",
+                (name,),
+            ).fetchone()
+            dev_count = connection.execute(
+                "SELECT COUNT(*) AS cnt FROM devices WHERE COALESCE(node_name,'Default')=?",
+                (name,),
+            ).fetchone()["cnt"]
+            nodes.append({
+                "node_name": name,
+                "last_seen": row["last_seen"],
+                "status": latest["status"] if latest else "UNKNOWN",
+                "ssid": latest["ssid"] if latest else None,
+                "gateway": latest["gateway"] if latest else None,
+                "local_ip": latest["local_ip"] if latest else None,
+                "device_count": dev_count,
+            })
+    return nodes
+
+
+@api.get("/anomalies")
+def get_anomalies(node: str | None = None):
+    with get_connection() as connection:
+        return detect_network_anomalies(connection, node_name=node)
+
+
+@api.get("/overview")
+def overview(node: str | None = None):
+    with get_connection() as connection:
+        if node:
+            network = connection.execute(
+                "SELECT * FROM networks WHERE COALESCE(node_name,'Default')=? ORDER BY id DESC LIMIT 1",
+                (node,),
+            ).fetchone()
+            dev_where = "WHERE COALESCE(node_name,'Default')=?"
+            dev_and = "AND COALESCE(node_name,'Default')=?"
+            params: tuple = (node, node, node, node, node)
+        else:
+            network = connection.execute("SELECT * FROM networks ORDER BY id DESC LIMIT 1").fetchone()
+            dev_where = ""
+            dev_and = ""
+            params = ()
         counts = connection.execute(
-            """
+            f"""
             SELECT
-              (SELECT COUNT(*) FROM devices) total_devices,
-              (SELECT COUNT(*) FROM devices WHERE status!='DEVICE OFFLINE') online_devices,
-              (SELECT COUNT(*) FROM devices WHERE status='DEVICE OFFLINE') offline_devices,
+              (SELECT COUNT(*) FROM devices {dev_where}) total_devices,
+              (SELECT COUNT(*) FROM devices WHERE status!='DEVICE OFFLINE' {dev_and}) online_devices,
+              (SELECT COUNT(*) FROM devices WHERE status='DEVICE OFFLINE' {dev_and}) offline_devices,
               (SELECT COUNT(*) FROM devices
-               WHERE datetime(first_seen) >= datetime('now','-1 day')) new_devices,
+               WHERE datetime(first_seen) >= datetime('now','-1 day') {dev_and}) new_devices,
               (SELECT COUNT(*) FROM devices
-               WHERE trusted=0 AND (custom_name IS NULL OR custom_name='')) unknown_devices,
+               WHERE trusted=0 AND (custom_name IS NULL OR custom_name='') {dev_and}) unknown_devices,
               (SELECT COUNT(*) FROM websites) total_websites,
               (SELECT COUNT(*) FROM websites WHERE status='ONLINE') websites_online,
               (SELECT COUNT(*) FROM websites WHERE status='DOWN') websites_down,
@@ -332,7 +408,8 @@ def overview():
                WHERE status='ONLINE' AND security_score IS NOT NULL) avg_score,
               (SELECT COUNT(*) FROM alerts WHERE acknowledged=0) open_alerts,
               (SELECT COUNT(*) FROM alerts WHERE acknowledged=0 AND severity='High') high_alerts
-            """
+            """,
+            params,
         ).fetchone()
     result = dict(counts)
     avg = result.pop("avg_score")
@@ -528,11 +605,11 @@ def _upsert_device(connection: sqlite3.Connection, device: DeviceIn, alert_new: 
 
     cursor = connection.execute(
         """INSERT INTO devices
-           (ip,mac,hostname,vendor,device_type,status,ssid,bssid,custom_name,trusted,open_ports)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+           (ip,mac,hostname,vendor,device_type,status,ssid,bssid,custom_name,trusted,open_ports,node_name)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
         (device.ip, mac, device.hostname, device.vendor, device.device_type, "NEW DEVICE",
          ssid, normalize_mac(device.bssid), device.custom_name or None, int(bool(device.trusted)),
-         ports_json),
+         ports_json, device.node_name or "Default"),
     )
     device_id = cursor.lastrowid
     connection.execute(
@@ -581,6 +658,7 @@ def record_device_scan(payload: DeviceScanIn):
         for device in payload.devices:
             device.ssid = payload.ssid
             device.bssid = device.bssid or payload.bssid
+            device.node_name = payload.node_name or device.node_name or "Default"
             ids.append(_upsert_device(connection, device, alert_new=baseline))
             mac = normalize_mac(device.mac)
             if gateway_mac and mac == gateway_mac and device.ip and device.ip != payload.gateway:
@@ -624,11 +702,19 @@ def _hydrate_device(row: sqlite3.Row) -> dict:
 
 
 @api.get("/devices")
-def list_devices():
+def list_devices(node: str | None = None):
     with get_connection() as connection:
-        return [_hydrate_device(row) for row in connection.execute(
-            "SELECT * FROM devices ORDER BY status='DEVICE OFFLINE', last_seen DESC"
-        ).fetchall()]
+        if node:
+            rows = connection.execute(
+                "SELECT * FROM devices WHERE COALESCE(node_name,'Default')=? "
+                "ORDER BY status='DEVICE OFFLINE', last_seen DESC",
+                (node,),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT * FROM devices ORDER BY status='DEVICE OFFLINE', last_seen DESC"
+            ).fetchall()
+        return [_hydrate_device(row) for row in rows]
 
 
 @api.post("/devices/{device_id}/scan-ports")
@@ -687,7 +773,76 @@ def host_listening_ports():
 
 @api.get("/host/connections")
 def host_outbound_connections():
-    return get_local_outbound_connections()
+    conns = get_local_outbound_connections()
+    with get_connection() as connection:
+        row = connection.execute(
+            "SELECT value FROM settings WHERE key='abuseipdb_api_key'"
+        ).fetchone()
+        abuse_key = row["value"] if row else None
+        for item in conns:
+            threat = check_ip_threat(item["remote_ip"], abuseipdb_key=abuse_key)
+            item["threat"] = threat
+            if threat["malicious"]:
+                item["risk"] = "High"
+                raise_alert(
+                    connection,
+                    "HOST",
+                    "High",
+                    "Host connected to known malicious IP",
+                    f"Proses {item['process']} (PID {item['pid']}) terhubung ke "
+                    f"{item['remote_ip']}:{item['remote_port']} ({threat['source']}: {threat['reason']}).",
+                    dedup_key=f"malicious-ip:{item['remote_ip']}:{item['process']}",
+                )
+    return conns
+
+
+@api.get("/threat-intel/status")
+def threat_intel_status():
+    return get_threat_intel_status()
+
+
+@api.post("/threat-intel/refresh")
+def threat_intel_refresh():
+    return refresh_threat_feeds()
+
+
+@api.get("/host/firewall")
+def list_firewall_blocks():
+    with get_connection() as connection:
+        return [
+            dict(r)
+            for r in connection.execute("SELECT * FROM firewall_blocks ORDER BY id DESC").fetchall()
+        ]
+
+
+@api.post("/host/firewall/block")
+def firewall_block_ip(payload: FirewallBlockIn):
+    try:
+        clean_ip = validate_block_ip(payload.ip)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    fw_res = apply_windows_firewall_block(clean_ip)
+    with get_connection() as connection:
+        connection.execute(
+            """INSERT INTO firewall_blocks(ip,reason,rule_name,applied)
+               VALUES(?,?,?,?)
+               ON CONFLICT(ip) DO UPDATE SET reason=excluded.reason, applied=excluded.applied""",
+            (clean_ip, payload.reason, fw_res["rule_name"], int(fw_res["applied"])),
+        )
+        row = connection.execute("SELECT * FROM firewall_blocks WHERE ip=?", (clean_ip,)).fetchone()
+    return {"ok": fw_res["applied"], "block": dict(row), "error": fw_res["error"]}
+
+
+@api.delete("/host/firewall/{block_id}")
+def firewall_unblock_ip(block_id: int):
+    with get_connection() as connection:
+        row = connection.execute("SELECT * FROM firewall_blocks WHERE id=?", (block_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Firewall block not found")
+        remove_windows_firewall_block(row["ip"])
+        connection.execute("DELETE FROM firewall_blocks WHERE id=?", (block_id,))
+    return {"ok": True, "ip": row["ip"]}
 
 
 def _router_settings(connection: sqlite3.Connection) -> dict[str, str]:
@@ -984,6 +1139,72 @@ def website_subdomains(website_id: int):
     return {"domain": row["domain"], "subdomains": subs, "count": len(subs)}
 
 
+@api.post("/websites/{website_id}/scan-webshells")
+def scan_website_webshells(website_id: int, payload: WebshellScanIn):
+    with get_connection() as connection:
+        site = connection.execute("SELECT * FROM websites WHERE id=?", (website_id,)).fetchone()
+        if not site:
+            raise HTTPException(404, "Website not found")
+        prev_hashes = {
+            r["file_path"]: r["sha256"]
+            for r in connection.execute(
+                "SELECT file_path, sha256 FROM website_file_hashes WHERE website_id=?",
+                (website_id,),
+            ).fetchall()
+        }
+
+    try:
+        result = scan_remote_webshells(
+            protocol=payload.protocol,
+            host=payload.host.strip(),
+            port=payload.port,
+            username=payload.username.strip(),
+            password=payload.password,
+            root_path=payload.root_path.strip() or "/public_html",
+        )
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, f"Gagal memindai file PHP via {payload.protocol.upper()}: {exc}") from exc
+
+    new_files: list[str] = []
+    modified_files: list[str] = []
+    with get_connection() as connection:
+        for f in result["files"]:
+            path = f["path"]
+            sha = f["sha256"]
+            if prev_hashes:
+                if path not in prev_hashes:
+                    new_files.append(path)
+                elif prev_hashes[path] != sha:
+                    modified_files.append(path)
+            connection.execute(
+                """INSERT INTO website_file_hashes(website_id,file_path,sha256,last_seen)
+                   VALUES(?,?,?,CURRENT_TIMESTAMP)
+                   ON CONFLICT(website_id,file_path)
+                   DO UPDATE SET sha256=excluded.sha256, last_seen=CURRENT_TIMESTAMP""",
+                (website_id, path, sha),
+            )
+        for hit in result["suspicious"]:
+            raise_alert(
+                connection,
+                "WEBSITE",
+                "High",
+                f"{site['domain']}: Indikasi webshell/backdoor PHP",
+                f"{hit['path']} — {hit['reason']}",
+                dedup_key=f"webshell:{website_id}:{hit['path']}",
+            )
+    return {
+        "domain": site["domain"],
+        "scanned_count": result["scanned_count"],
+        "suspicious_count": result["suspicious_count"],
+        "suspicious": result["suspicious"],
+        "new_files": new_files,
+        "modified_files": modified_files,
+        "baseline_initialized": not bool(prev_hashes),
+    }
+
+
 @api.get("/websites/{website_id}/fix-bundle")
 def website_fix_bundle(website_id: int, target: FixTarget = "htaccess"):
     with get_connection() as connection:
@@ -1149,8 +1370,9 @@ STRING_SETTINGS = {
     "router_host",
     "router_user",
     "router_password",
+    "abuseipdb_api_key",
 }
-SECRET_SETTINGS = {"telegram_bot_token", "llm_api_key", "router_password"}
+SECRET_SETTINGS = {"telegram_bot_token", "llm_api_key", "router_password", "abuseipdb_api_key"}
 SETTING_KEYS = BOOL_SETTINGS | set(INT_SETTINGS) | set(ENUM_SETTINGS) | STRING_SETTINGS
 
 

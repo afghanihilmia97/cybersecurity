@@ -5,11 +5,13 @@ import {
   addWebsite,
   AiAlertExplanation,
   AiPostureSummary,
+  AnomalyReport,
   applyWebsiteFix,
   AppSettings,
   approveRemediationPlan,
   AutostartStatus,
   blockDevice,
+  blockHostIp,
   createBackup,
   createRemediationPlan,
   deleteDevice,
@@ -18,21 +20,26 @@ import {
   DeviceHistoryEntry,
   DnsRecords,
   executiveReportUrl,
+  FirewallBlock,
   FixTarget,
   getAiAlertExplanation,
   getAiRemediationDraft,
   getAiSummary,
   getAlerts,
+  getAnomalies,
   getAutostart,
   getDeviceHistory,
   getDevices,
+  getFirewallBlocks,
   getHostConnections,
   getHostPorts,
   getNetworkHistory,
+  getNodes,
   getOverview,
   getRemediationPlans,
   getSettings,
   getStoredApiKey,
+  getThreatIntelStatus,
   getWebsiteDns,
   getWebsiteFindings,
   getWebsiteFixBundle,
@@ -42,14 +49,17 @@ import {
   HostListeningPort,
   HostOutboundConnection,
   NetworkHistoryEntry,
+  NodeInfo,
   Overview,
   purgeOldData,
   reconcileDevices,
+  refreshThreatIntel,
   rejectRemediationPlan,
   RemediationPlan,
   reportUrl,
   scanDevicePorts,
   scanWebsite,
+  scanWebsiteWebshells,
   SecurityAlert,
   sendWeeklyDigest,
   setAutostart,
@@ -57,8 +67,10 @@ import {
   SubdomainResult,
   syncCloud,
   testNotifications,
+  ThreatIntelStatus,
   triggerNetworkScan,
   unblockDevice,
+  unblockHostIp,
   updateDevice,
   updateSetting,
   updateWebsite,
@@ -68,6 +80,7 @@ import {
   WebsiteFixBundle,
   websiteFixDownloadUrl,
   WebsiteScanHistoryEntry,
+  WebshellScanResult,
 } from "./services/api";
 
 type ViewId = "overview" | "network" | "devices" | "websites" | "alerts" | "settings";
@@ -205,6 +218,16 @@ export default function App() {
   const [routerPassDraft, setRouterPassDraft] = useState("");
   const [sendingDigest, setSendingDigest] = useState(false);
 
+  const [nodes, setNodes] = useState<NodeInfo[]>([]);
+  const [selectedNode, setSelectedNode] = useState<string>("");
+  const [anomalies, setAnomalies] = useState<AnomalyReport | null>(null);
+  const [threatStatus, setThreatStatus] = useState<ThreatIntelStatus | null>(null);
+  const [refreshingThreat, setRefreshingThreat] = useState(false);
+  const [firewallBlocks, setFirewallBlocks] = useState<FirewallBlock[]>([]);
+  const [selectedTopoDevice, setSelectedTopoDevice] = useState<Device | null>(null);
+  const [webshellResult, setWebshellResult] = useState<WebshellScanResult | null>(null);
+  const [scanningWebshells, setScanningWebshells] = useState(false);
+
   const mobileMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const historyCloseBtnRef = useRef<HTMLButtonElement | null>(null);
 
@@ -246,18 +269,22 @@ export default function App() {
   async function loadAll(showSpinner = false) {
     if (showSpinner) setLoading(true);
     try {
-      const [nextOverview, nextDevices, nextWebsites, nextAlerts, nextSettings] = await Promise.all([
-        getOverview(),
-        getDevices(),
-        getWebsites(),
-        getAlerts("all"),
-        getSettings(),
-      ]);
+      const nodeParam = selectedNode || undefined;
+      const [nextOverview, nextDevices, nextWebsites, nextAlerts, nextSettings, nextNodes] =
+        await Promise.all([
+          getOverview(nodeParam),
+          getDevices(nodeParam),
+          getWebsites(),
+          getAlerts("all"),
+          getSettings(),
+          getNodes(),
+        ]);
       setOverview(nextOverview);
       setDevices(nextDevices);
       setWebsites(nextWebsites);
       setAlerts(nextAlerts);
       setSettings(nextSettings);
+      setNodes(nextNodes);
       setPurgeDays(nextSettings.retention_days);
       setNotifyMinDraft(nextSettings.notify_min_severity);
       setTgChatDraft(nextSettings.telegram_chat_id);
@@ -278,17 +305,26 @@ export default function App() {
       setSelectedWebsiteId(activeSiteId);
 
       if (view === "overview") {
-        setAiSummary(await getAiSummary());
+        const [summaryData, anomalyData] = await Promise.all([
+          getAiSummary(),
+          getAnomalies(selectedNode || undefined),
+        ]);
+        setAiSummary(summaryData);
+        setAnomalies(anomalyData);
       }
       if (view === "network") {
-        const [netHist, ports, conns] = await Promise.all([
+        const [netHist, ports, conns, intel, fw] = await Promise.all([
           getNetworkHistory(),
           getHostPorts(),
           getHostConnections(),
+          getThreatIntelStatus(),
+          getFirewallBlocks(),
         ]);
         setNetworkHistory(netHist);
         setHostPorts(ports);
         setHostConnections(conns);
+        setThreatStatus(intel);
+        setFirewallBlocks(fw);
       }
       if (view === "websites") {
         setPlans(await getRemediationPlans());
@@ -322,7 +358,7 @@ export default function App() {
     void loadAll(loading);
     const timer = window.setInterval(() => void loadAll(false), 30_000);
     return () => window.clearInterval(timer);
-  }, [view]);
+  }, [view, selectedNode]);
 
   useEffect(() => {
     if (view === "websites" && selectedWebsiteId) {
@@ -770,6 +806,79 @@ export default function App() {
     }
   }
 
+  async function handleRefreshThreatIntel() {
+    setRefreshingThreat(true);
+    setError("");
+    try {
+      const res = await refreshThreatIntel();
+      setThreatStatus(res);
+      setHostConnections(await getHostConnections());
+      setNotice(
+        `Feed Threat Intelligence diperbarui: ${res.ip_count} IP C2 & ${res.cidr_count} rentang DROP aktif.`
+      );
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Gagal memperbarui feed Threat Intelligence.");
+    } finally {
+      setRefreshingThreat(false);
+    }
+  }
+
+  async function handleBlockHostIp(ip: string, processName: string) {
+    setError("");
+    try {
+      const res = await blockHostIp(ip, `Karantina koneksi proses ${processName}`);
+      setFirewallBlocks(await getFirewallBlocks());
+      if (res.ok) {
+        setNotice(`IP ${ip} berhasil diblokir di Windows Defender Firewall.`);
+      } else {
+        setError(res.error || `Rule firewall untuk ${ip} belum aktif (butuh hak Administrator).`);
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Gagal memblokir IP di Windows Firewall.");
+    }
+  }
+
+  async function handleUnblockHostIp(block: FirewallBlock) {
+    setError("");
+    try {
+      await unblockHostIp(block.id);
+      setFirewallBlocks(await getFirewallBlocks());
+      setNotice(`Blokir Windows Firewall untuk IP ${block.ip} telah dicabut.`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Gagal mencabut blokir firewall.");
+    }
+  }
+
+  async function handleScanWebshells(site: Website) {
+    if (!ftpUser.trim() || !ftpPass) {
+      setError("Isi Username dan Password FTP/FTPS/SFTP terlebih dahulu pada form di samping.");
+      return;
+    }
+    setScanningWebshells(true);
+    setError("");
+    setWebshellResult(null);
+    try {
+      const rootDir = ftpPath.trim().replace(/\/\.htaccess$/i, "") || "/public_html";
+      const res = await scanWebsiteWebshells(site.id, {
+        protocol: ftpProtocol,
+        host: ftpHost.trim() || site.domain,
+        port: ftpPort,
+        username: ftpUser.trim(),
+        password: ftpPass,
+        root_path: rootDir,
+      });
+      setWebshellResult(res);
+      setNotice(
+        `Pemindaian integritas PHP selesai: ${res.scanned_count} file dipindai, ${res.suspicious_count} indikasi webshell.`
+      );
+      await loadAll(false);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Gagal memindai webshell/integritas PHP.");
+    } finally {
+      setScanningWebshells(false);
+    }
+  }
+
   const currentNav = NAV_ITEMS.find((item) => item.id === view) || NAV_ITEMS[0];
   const openAlerts = alerts.filter((item) => item.acknowledged === 0);
   const untrustedDevices = devices.filter(
@@ -917,6 +1026,18 @@ export default function App() {
                   ))}
                 </ul>
               </div>
+              {anomalies && anomalies.anomaly_count > 0 && (
+                <div>
+                  <strong>Anomali perilaku jaringan ({anomalies.anomaly_count}):</strong>
+                  <ul>
+                    {anomalies.anomalies.map((item, idx) => (
+                      <li key={idx}>
+                        <strong>[{item.severity.toUpperCase()}] {item.title}:</strong> {item.detail}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           )}
         </section>
@@ -1168,23 +1289,184 @@ export default function App() {
           )}
         </section>
 
+        <section className="panel" aria-labelledby="topology-heading">
+          <div className="panel-head">
+            <div>
+              <h2 id="topology-heading">Peta Topologi Jaringan Interaktif</h2>
+              <span className="panel-sub">
+                Klik perangkat pada peta untuk melihat detail IP, MAC, vendor, dan port terbuka
+              </span>
+            </div>
+            <span className="tag">{devices.filter((d) => d.status !== "DEVICE OFFLINE").length} AKTIF</span>
+          </div>
+          {devices.length === 0 ? (
+            <div className="state-box">
+              <p>Belum ada perangkat untuk digambarkan pada peta topologi.</p>
+            </div>
+          ) : (
+            <div className="split-grid">
+              <div className="topology-canvas">
+                {(() => {
+                  const activeDevs = devices
+                    .filter((d) => d.status !== "DEVICE OFFLINE")
+                    .slice(0, 10);
+                  const shownDevs = activeDevs.length > 0 ? activeDevs : devices.slice(0, 10);
+                  const svgHeight = Math.max(220, shownDevs.length * 46 + 32);
+                  const gwY = Math.round(svgHeight / 2);
+                  return (
+                    <svg
+                      className="topology-svg"
+                      viewBox={`0 0 640 ${svgHeight}`}
+                      role="img"
+                      aria-label="Diagram topologi Internet ke Router dan perangkat LAN"
+                    >
+                      {/* Internet -> Gateway */}
+                      <line x1="110" y1={gwY} x2="215" y2={gwY} stroke="var(--control-border)" strokeWidth="2" />
+                      <rect x="14" y={gwY - 22} width="96" height="44" rx="6" fill="var(--surface-2)" stroke="var(--accent)" strokeWidth="1.5" />
+                      <text x="62" y={gwY + 4} textAnchor="middle" fill="var(--text)" fontSize="12" fontWeight="700">
+                        INTERNET
+                      </text>
+
+                      {/* Gateway node */}
+                      <rect x="215" y={gwY - 28} width="145" height="56" rx="6" fill="var(--surface-2)" stroke="var(--good)" strokeWidth="2" />
+                      <text x="287" y={gwY - 5} textAnchor="middle" fill="var(--text)" fontSize="12" fontWeight="700">
+                        ROUTER / GATEWAY
+                      </text>
+                      <text x="287" y={gwY + 14} textAnchor="middle" fill="var(--muted)" fontSize="11" fontFamily="monospace">
+                        {net?.gateway || "192.168.1.1"}
+                      </text>
+
+                      {/* Device nodes */}
+                      {shownDevs.map((dev, idx) => {
+                        const y = 32 + idx * 46;
+                        const isSel = selectedTopoDevice?.id === dev.id;
+                        const hasRiskyPort = (dev.open_ports || []).some((p) => p.risk === "High");
+                        const stroke =
+                          dev.blocked === 1 || hasRiskyPort
+                            ? "var(--high)"
+                            : dev.trusted === 1
+                            ? "var(--good)"
+                            : "var(--warn)";
+                        const label = (dev.custom_name || dev.hostname || dev.ip || dev.mac).slice(0, 22);
+                        return (
+                          <g
+                            key={dev.id}
+                            className="topology-node"
+                            tabIndex={0}
+                            role="button"
+                            aria-label={`Pilih perangkat ${label}`}
+                            onClick={() => setSelectedTopoDevice(dev)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                setSelectedTopoDevice(dev);
+                              }
+                            }}
+                          >
+                            <line x1="360" y1={gwY} x2="430" y2={y} stroke={stroke} strokeWidth={isSel ? "2.5" : "1.5"} />
+                            <rect
+                              x="430"
+                              y={y - 18}
+                              width="196"
+                              height="36"
+                              rx="6"
+                              fill="var(--surface-2)"
+                              stroke={stroke}
+                              strokeWidth={isSel ? "2.5" : "1.5"}
+                            />
+                            <text x="440" y={y - 2} fill="var(--text)" fontSize="11.5" fontWeight="700">
+                              {label}
+                            </text>
+                            <text x="440" y={y + 12} fill="var(--muted)" fontSize="10" fontFamily="monospace">
+                              {dev.ip || "-"} | {dev.blocked ? "BLOCKED" : dev.trusted ? "TRUSTED" : "UNTRUSTED"}
+                            </text>
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  );
+                })()}
+              </div>
+
+              <div className="record-card">
+                <h3>Detail Node Terpilih</h3>
+                {!selectedTopoDevice ? (
+                  <p className="panel-sub" style={{ margin: 0 }}>
+                    Pilih salah satu perangkat pada diagram di sebelah kiri untuk melihat detailnya.
+                  </p>
+                ) : (
+                  <>
+                    <div className="record-top">
+                      <span className="record-title">
+                        {selectedTopoDevice.custom_name || selectedTopoDevice.hostname || "Tanpa Nama"}
+                      </span>
+                      <span
+                        className={
+                          selectedTopoDevice.blocked
+                            ? "tag tag-high"
+                            : selectedTopoDevice.trusted
+                            ? "tag tag-good"
+                            : "tag tag-warn"
+                        }
+                      >
+                        {selectedTopoDevice.blocked
+                          ? "BLOCKED"
+                          : selectedTopoDevice.trusted
+                          ? "TRUSTED"
+                          : "BELUM DIKENAL"}
+                      </span>
+                    </div>
+                    <div className="record-meta">
+                      <span className="mono">IP: {selectedTopoDevice.ip || "-"}</span>
+                      <span className="mono">MAC: {selectedTopoDevice.mac}</span>
+                      <span>Vendor: {selectedTopoDevice.vendor || "Tidak diketahui"}</span>
+                      <span>Tipe: {selectedTopoDevice.device_type}</span>
+                    </div>
+                    <div className="record-actions">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => selectView("devices")}
+                      >
+                        Kelola di Tab Perangkat
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+
         <section className="panel" aria-labelledby="host-conns-heading">
           <div className="panel-head">
             <div>
-              <h2 id="host-conns-heading">Koneksi Keluar Aktif (PC Ini)</h2>
+              <h2 id="host-conns-heading">Koneksi Keluar Aktif & Threat Intelligence (PC Ini)</h2>
               <span className="panel-sub">
-                {hostConnections.length} koneksi TCP aktif,{" "}
-                {hostConnections.filter((c) => !c.is_private).length} ke alamat publik
+                {hostConnections.length} koneksi aktif | Feed Threat Intel:{" "}
+                {threatStatus
+                  ? `${threatStatus.ip_count} IP C2 & ${threatStatus.cidr_count} rentang DROP`
+                  : "belum dimuat"}
               </span>
             </div>
-            <button
-              type="button"
-              className="btn"
-              disabled={hostConnsLoading}
-              onClick={() => void handleRefreshHostConnections()}
-            >
-              {hostConnsLoading ? "Memuat..." : "Muat Ulang Koneksi"}
-            </button>
+            <div className="record-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={refreshingThreat}
+                onClick={() => void handleRefreshThreatIntel()}
+              >
+                {refreshingThreat ? "Memperbarui Feed..." : "Perbarui Threat Feed"}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={hostConnsLoading}
+                onClick={() => void handleRefreshHostConnections()}
+              >
+                {hostConnsLoading ? "Memuat..." : "Muat Ulang Koneksi"}
+              </button>
+            </div>
           </div>
           {hostConnections.length === 0 ? (
             <div className="state-box">
@@ -1206,19 +1488,76 @@ export default function App() {
                       </span>
                     </span>
                     <div className="record-tags">
+                      {conn.threat?.malicious && (
+                        <span className="tag tag-high">
+                          THREAT: {conn.threat.source}
+                        </span>
+                      )}
                       <span className={conn.is_private ? "tag" : "tag tag-good"}>
                         {conn.is_private ? "LAN/LOKAL" : "PUBLIK"}
                       </span>
                       <span className={severityTagClass(conn.risk)}>{conn.risk.toUpperCase()}</span>
                     </div>
                   </div>
-                  <div className="record-meta">
-                    <span className="mono">
-                      Asal: {conn.local_ip}:{conn.local_port}
-                    </span>
-                    <span className="mono">PID: {conn.pid ?? "-"}</span>
+                  {conn.threat?.malicious && (
+                    <p style={{ margin: 0, color: "var(--high)", fontSize: "0.86rem" }}>
+                      {conn.threat.reason}
+                    </p>
+                  )}
+                  <div className="record-top">
+                    <div className="record-meta">
+                      <span className="mono">
+                        Asal: {conn.local_ip}:{conn.local_port}
+                      </span>
+                      <span className="mono">PID: {conn.pid ?? "-"}</span>
+                    </div>
+                    {!conn.is_private && (
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        onClick={() => void handleBlockHostIp(conn.remote_ip, conn.process)}
+                      >
+                        Karantina IP (Firewall)
+                      </button>
+                    )}
                   </div>
                 </article>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <section className="panel" aria-labelledby="fw-heading">
+          <div className="panel-head">
+            <h2 id="fw-heading">Karantina Windows Defender Firewall</h2>
+            <span className="panel-sub">{firewallBlocks.length} IP dikarantina</span>
+          </div>
+          {firewallBlocks.length === 0 ? (
+            <div className="state-box">
+              <p>
+                Belum ada IP yang dikarantina. Klik Karantina IP pada koneksi keluar yang mencurigakan
+                untuk memblokirnya langsung di Windows Firewall.
+              </p>
+            </div>
+          ) : (
+            <div className="record-list">
+              {firewallBlocks.map((fb) => (
+                <div className="setting-row" key={fb.id}>
+                  <div className="setting-info">
+                    <strong className="mono">{fb.ip}</strong>
+                    <span>
+                      {fb.reason || fb.rule_name} | Status OS:{" "}
+                      {fb.applied ? "Aktif di Windows Firewall" : "Tercatat (perlu Run as Administrator)"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleUnblockHostIp(fb)}
+                  >
+                    Cabut Blokir
+                  </button>
+                </div>
               ))}
             </div>
           )}
@@ -1816,7 +2155,38 @@ export default function App() {
                           ? "Menerapkan & Memverifikasi..."
                           : "Terapkan & Verifikasi Sekarang"}
                       </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={scanningWebshells}
+                        onClick={() => void handleScanWebshells(selectedSite)}
+                      >
+                        {scanningWebshells
+                          ? "Memindai File PHP..."
+                          : "Pindai Webshell & Integritas PHP"}
+                      </button>
                     </div>
+                    {webshellResult && webshellResult.domain === selectedSite.domain && (
+                      <div className="explain-box">
+                        <strong>
+                          Hasil Audit Integritas PHP ({webshellResult.scanned_count} file dipindai)
+                        </strong>
+                        <p style={{ margin: 0 }}>
+                          Indikasi webshell: <strong>{webshellResult.suspicious_count}</strong> | File
+                          baru: <strong>{webshellResult.new_files.length}</strong> | File berubah:{" "}
+                          <strong>{webshellResult.modified_files.length}</strong>
+                        </p>
+                        {webshellResult.suspicious.length > 0 && (
+                          <ul>
+                            {webshellResult.suspicious.map((hit, idx) => (
+                              <li key={idx}>
+                                <span className="mono">{hit.path}</span>: {hit.reason}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
                   </form>
                 </div>
               )}
@@ -2755,6 +3125,21 @@ export default function App() {
               </div>
             </div>
             <div className="topbar-actions">
+              {nodes.length > 0 && (
+                <select
+                  className="node-select"
+                  aria-label="Pilih lokasi atau node jaringan"
+                  value={selectedNode}
+                  onChange={(e) => setSelectedNode(e.target.value)}
+                >
+                  <option value="">Semua Lokasi ({nodes.length})</option>
+                  {nodes.map((n) => (
+                    <option key={n.node_name} value={n.node_name}>
+                      {n.node_name} ({n.device_count} perangkat)
+                    </option>
+                  ))}
+                </select>
+              )}
               <button
                 type="button"
                 className="btn"

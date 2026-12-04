@@ -209,12 +209,31 @@ def init_db() -> None:
                 scanned_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY(website_id) REFERENCES websites(id)
             );
+            CREATE TABLE IF NOT EXISTS firewall_blocks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ip TEXT UNIQUE NOT NULL,
+                reason TEXT,
+                rule_name TEXT NOT NULL,
+                applied INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS website_file_hashes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                website_id INTEGER NOT NULL,
+                file_path TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                first_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(website_id, file_path),
+                FOREIGN KEY(website_id) REFERENCES websites(id)
+            );
             """
         )
         connection.execute("DROP TABLE IF EXISTS arp_observations")
 
         _add_column(connection, "devices", "open_ports", "TEXT")
         _add_column(connection, "devices", "blocked", "INTEGER DEFAULT 0")
+        _add_column(connection, "devices", "node_name", "TEXT DEFAULT 'Default'")
         for column, decl in (
             ("gateway_mac", "TEXT"),
             ("connection_type", "TEXT"),
@@ -222,6 +241,7 @@ def init_db() -> None:
             ("cipher", "TEXT"),
             ("signal", "TEXT"),
             ("last_seen", "TEXT"),
+            ("node_name", "TEXT DEFAULT 'Default'"),
         ):
             _add_column(connection, "networks", column, decl)
         for column, decl in (
@@ -229,6 +249,7 @@ def init_db() -> None:
             ("authentication", "TEXT"),
             ("cipher", "TEXT"),
             ("interface_name", "TEXT"),
+            ("node_name", "TEXT DEFAULT 'Default'"),
         ):
             _add_column(connection, "network_history", column, decl)
         _add_column(connection, "alerts", "dedup_key", "TEXT")

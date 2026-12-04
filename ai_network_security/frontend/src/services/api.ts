@@ -89,6 +89,61 @@ export interface HostOutboundConnection {
   process: string;
   is_private: boolean;
   risk: "High" | "Medium" | "Low" | "Info";
+  threat?: {
+    malicious: boolean;
+    source: string | null;
+    reason: string | null;
+  };
+}
+
+export interface NodeInfo {
+  node_name: string;
+  last_seen: string | null;
+  status: string;
+  ssid: string | null;
+  gateway: string | null;
+  local_ip: string | null;
+  device_count: number;
+}
+
+export interface AnomalyItem {
+  severity: "High" | "Medium" | "Low" | "Info";
+  category: string;
+  title: string;
+  detail: string;
+}
+
+export interface AnomalyReport {
+  evaluated_at: string;
+  total_devices: number;
+  anomaly_count: number;
+  anomalies: AnomalyItem[];
+}
+
+export interface ThreatIntelStatus {
+  updated_at: string | null;
+  ip_count: number;
+  cidr_count: number;
+  sources: string[];
+}
+
+export interface FirewallBlock {
+  id: number;
+  ip: string;
+  reason: string | null;
+  rule_name: string;
+  applied: number;
+  created_at: string;
+}
+
+export interface WebshellScanResult {
+  domain: string;
+  scanned_count: number;
+  suspicious_count: number;
+  suspicious: Array<{ path: string; severity: string; reason: string }>;
+  new_files: string[];
+  modified_files: string[];
+  baseline_initialized: boolean;
 }
 
 export interface Device {
@@ -353,7 +408,11 @@ export const sendWeeklyDigest = () =>
   );
 
 export const getHealth = () => request<{ ok: boolean; auth_required: boolean }>("/api/health");
-export const getOverview = () => request<Overview>("/api/overview");
+export const getNodes = () => request<NodeInfo[]>("/api/nodes");
+export const getAnomalies = (node?: string) =>
+  request<AnomalyReport>(node ? `/api/anomalies?node=${encodeURIComponent(node)}` : "/api/anomalies");
+export const getOverview = (node?: string) =>
+  request<Overview>(node ? `/api/overview?node=${encodeURIComponent(node)}` : "/api/overview");
 export const triggerNetworkScan = (scanPorts = false) =>
   request<{ ok: boolean; status: string; devices_recorded: number }>(
     `/api/network/scan-now?scan_ports=${scanPorts ? "true" : "false"}`,
@@ -361,8 +420,20 @@ export const triggerNetworkScan = (scanPorts = false) =>
   );
 export const getHostPorts = () => request<HostListeningPort[]>("/api/host/ports");
 export const getHostConnections = () => request<HostOutboundConnection[]>("/api/host/connections");
+export const getThreatIntelStatus = () => request<ThreatIntelStatus>("/api/threat-intel/status");
+export const refreshThreatIntel = () =>
+  request<ThreatIntelStatus>("/api/threat-intel/refresh", { method: "POST" });
+export const getFirewallBlocks = () => request<FirewallBlock[]>("/api/host/firewall");
+export const blockHostIp = (ip: string, reason: string) =>
+  request<{ ok: boolean; block: FirewallBlock; error: string | null }>("/api/host/firewall/block", {
+    method: "POST",
+    body: JSON.stringify({ ip, reason }),
+  });
+export const unblockHostIp = (id: number) =>
+  request<{ ok: boolean; ip: string }>(`/api/host/firewall/${id}`, { method: "DELETE" });
 
-export const getDevices = () => request<Device[]>("/api/devices");
+export const getDevices = (node?: string) =>
+  request<Device[]>(node ? `/api/devices?node=${encodeURIComponent(node)}` : "/api/devices");
 export const updateDevice = (
   id: number,
   patch: { custom_name?: string; trusted?: boolean; blocked?: boolean }
@@ -416,6 +487,21 @@ export function websiteFixDownloadUrl(id: number, target: FixTarget): string {
 }
 export const applyWebsiteFix = (id: number, payload: ApplyFixPayload) =>
   request<ApplyFixResult>(`/api/websites/${id}/apply-fix`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+export const scanWebsiteWebshells = (
+  id: number,
+  payload: {
+    protocol: "ftps" | "ftp" | "sftp";
+    host: string;
+    port: number;
+    username: string;
+    password: string;
+    root_path: string;
+  }
+) =>
+  request<WebshellScanResult>(`/api/websites/${id}/scan-webshells`, {
     method: "POST",
     body: JSON.stringify(payload),
   });

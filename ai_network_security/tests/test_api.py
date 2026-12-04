@@ -334,3 +334,52 @@ def test_outbound_connections_block_device_subdomains_digest_and_executive_pdf()
     exec_pdf = client.get("/api/reports/executive.pdf")
     assert exec_pdf.status_code == 200
     assert exec_pdf.headers["content-type"].startswith("application/pdf")
+
+
+def test_mini_soc_nodes_anomalies_firewall_threat_intel_and_webshell():
+    client.post(
+        "/api/networks",
+        json={"ssid": "Kantor-WiFi", "local_ip": "10.0.0.5", "gateway": "10.0.0.1", "node_name": "Kantor"},
+    )
+    nodes = client.get("/api/nodes").json()
+    assert any(n["node_name"] == "Kantor" for n in nodes)
+
+    anomalies = client.get("/api/anomalies")
+    assert anomalies.status_code == 200
+    assert "anomalies" in anomalies.json()
+
+    intel = client.get("/api/threat-intel/status")
+    assert intel.status_code == 200
+    assert "ip_count" in intel.json()
+
+    with (
+        patch("backend.main.apply_windows_firewall_block", return_value={"applied": True, "rule_name": "AINetSec-Block-203.0.113.9", "error": None}),
+        patch("backend.main.remove_windows_firewall_block", return_value={"removed": True, "error": None}),
+    ):
+        blocked = client.post("/api/host/firewall/block", json={"ip": "203.0.113.9", "reason": "Test C2"})
+        assert blocked.status_code == 200
+        assert blocked.json()["ok"] is True
+        block_id = blocked.json()["block"]["id"]
+        assert any(b["ip"] == "203.0.113.9" for b in client.get("/api/host/firewall").json())
+        assert client.delete(f"/api/host/firewall/{block_id}").status_code == 200
+
+    site = client.post("/api/websites", json={"domain": "webshell-check.invalid"}).json()
+    fake_ws = {
+        "scanned_count": 2,
+        "suspicious_count": 1,
+        "files": [
+            {"path": "/public_html/wp-content/uploads/x.php", "sha256": "aaa", "size": 50},
+            {"path": "/public_html/index.php", "sha256": "bbb", "size": 100},
+        ],
+        "suspicious": [
+            {"path": "/public_html/wp-content/uploads/x.php", "severity": "High", "reason": "PHP in uploads"}
+        ],
+    }
+    with patch("backend.main.scan_remote_webshells", return_value=fake_ws):
+        res = client.post(
+            f"/api/websites/{site['id']}/scan-webshells",
+            json={"protocol": "ftps", "host": "ftp.webshell-check.invalid", "port": 21, "username": "u", "password": "p"},
+        )
+        assert res.status_code == 200
+        assert res.json()["suspicious_count"] == 1
+        assert res.json()["baseline_initialized"] is True
