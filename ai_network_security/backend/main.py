@@ -139,7 +139,7 @@ def _maintenance_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    if os.getenv("AI_SECURITY_DISABLE_SCHEDULER") != "1":
+    if os.getenv("AI_SECURITY_DISABLE_SCHEDULER") != "1" and not os.getenv("VERCEL"):
         threading.Thread(target=_website_monitor_loop, daemon=True).start()
         threading.Thread(target=_maintenance_loop, daemon=True).start()
         start_telegram_bot_thread()
@@ -187,16 +187,22 @@ def require_local_api_key(
 
 init_db()
 
-app = FastAPI(title="AI Network Security API", version="0.2.0", lifespan=lifespan)
+_allowed_hosts = ["127.0.0.1", "localhost", "::1", "[::1]", "testserver"] + [
+    h.strip() for h in os.getenv("AI_SECURITY_ALLOWED_HOSTS", "").split(",") if h.strip()
+]
+if os.getenv("VERCEL"):
+    _allowed_hosts.append("*.vercel.app")
+    for env_key in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+        val = (os.getenv(env_key) or "").strip()
+        if val:
+            _allowed_hosts.append(val)
+
+app = FastAPI(title="AI Network Security API", version="1.5.0", lifespan=lifespan)
 # Blocks DNS-rebinding pages from reaching the API through a foreign Host header.
-app.add_middleware(
-    TrustedHostMiddleware,
-    allowed_hosts=["127.0.0.1", "localhost", "::1", "[::1]", "testserver"]
-    + [h for h in os.getenv("AI_SECURITY_ALLOWED_HOSTS", "").split(",") if h],
-)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=_allowed_hosts)
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?|https://.*\.vercel\.app",
     allow_methods=["*"],
     allow_headers=["*"],
 )

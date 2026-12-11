@@ -1,6 +1,17 @@
-export const API_BASE =
-  (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_URL ||
-  "http://127.0.0.1:8000";
+function resolveApiBase(): string {
+  const configured = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_URL;
+  if (configured !== undefined && configured !== "") return configured;
+  if (
+    typeof window !== "undefined" &&
+    !["localhost", "127.0.0.1", "::1"].includes(window.location.hostname)
+  ) {
+    // On Vercel or any cloud host, frontend and /api share the same origin.
+    return "";
+  }
+  return "http://127.0.0.1:8000";
+}
+
+export const API_BASE = resolveApiBase();
 
 const API_KEY_STORAGE = "ai_security_api_key";
 const SESSION_TOKEN_STORAGE = "ai_security_session_token";

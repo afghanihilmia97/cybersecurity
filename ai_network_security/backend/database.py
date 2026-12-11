@@ -5,10 +5,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-DB_PATH = Path(os.getenv(
-    "AI_SECURITY_DB_PATH",
-    str(Path(__file__).resolve().parent.parent / "database" / "app.db"),
-))
+_DEFAULT_DB = (
+    "/tmp/ai_network_security.db"
+    if os.getenv("VERCEL")
+    else str(Path(__file__).resolve().parent.parent / "database" / "app.db")
+)
+DB_PATH = Path(os.getenv("AI_SECURITY_DB_PATH", _DEFAULT_DB))
 
 UNKNOWN_MAC = "UNKNOWN"
 
