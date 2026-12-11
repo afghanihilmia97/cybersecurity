@@ -473,3 +473,47 @@ def test_soar_mitre_compliance_defense_siem_and_audit_chain():
     variants = _generate_lookalikes("jakartafotocopy.com")
     assert "jakartafotokopy.com" in variants
     assert "jakartafotocopy.net" in variants
+
+
+def test_cloud_badge_status_cron_ai_chat_breach_and_ct_watch():
+    site = client.post("/api/websites", json={"domain": "cloud-badge.invalid"}).json()
+    site_id = site["id"]
+
+    badge = client.get("/api/badge/cloud-badge.invalid.svg")
+    assert badge.status_code == 200
+    assert badge.headers["content-type"].startswith("image/svg+xml")
+    assert "cloud-badge.invalid" in badge.text
+
+    status = client.get("/api/status/cloud-badge.invalid")
+    assert status.status_code == 200
+    assert status.json()["domain"] == "cloud-badge.invalid"
+
+    chat = client.post("/api/ai/chat", json={"question": "Kenapa skor website saya rendah?"})
+    assert chat.status_code == 200
+    assert "answer" in chat.json()
+
+    fake_breach = {
+        "email": "admin@cloud-badge.invalid",
+        "status": "BREACHED",
+        "breach_count": 2,
+        "breaches": ["Canva", "LinkedIn"],
+        "error": None,
+    }
+    with patch("backend.main.check_email_breaches", return_value=fake_breach):
+        br = client.post("/api/breach/check", json={"email": "admin@cloud-badge.invalid"})
+        assert br.status_code == 200
+        assert br.json()["status"] == "BREACHED"
+    assert any(b["email"] == "admin@cloud-badge.invalid" for b in client.get("/api/breach/history").json())
+
+    with patch("backend.main.discover_subdomains", side_effect=[["www.cloud-badge.invalid"], ["www.cloud-badge.invalid", "rogue.cloud-badge.invalid"]]):
+        first = client.post(f"/api/websites/{site_id}/ct-watch")
+        assert first.status_code == 200
+        assert first.json()["baseline_initialized"] is True
+        second = client.post(f"/api/websites/{site_id}/ct-watch")
+        assert second.status_code == 200
+        assert "rogue.cloud-badge.invalid" in second.json()["new_subdomains"]
+
+    with patch("backend.main.scan_registered_website", return_value={"status": "ONLINE", "security_score": 92}):
+        cron = client.get("/api/cron/scan-websites")
+        assert cron.status_code == 200
+        assert cron.json()["ok"] is True

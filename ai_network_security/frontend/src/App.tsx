@@ -9,18 +9,22 @@ import {
   applyWebsiteFix,
   AppSettings,
   approveRemediationPlan,
+  askAiAnalyst,
   AuditLogEntry,
   AuthStatus,
   AutostartStatus,
   blockDevice,
   blockHostIp,
+  BreachCheckEntry,
   CanaryStatus,
   checkCanary,
+  checkEmailBreach,
   ComplianceScorecard,
   createBackup,
   createIncident,
   createRemediationPlan,
   createUser,
+  CtWatchResult,
   deleteDevice,
   deleteUser,
   deleteWebsite,
@@ -41,6 +45,7 @@ import {
   getAuditLogs,
   getAuthStatus,
   getAutostart,
+  getBreachHistory,
   getComplianceScorecard,
   getDeviceHistory,
   getDevices,
@@ -86,16 +91,19 @@ import {
   NetworkHistoryEntry,
   NodeInfo,
   Overview,
+  publicStatusUrl,
   purgeOldData,
   reconcileDevices,
   refreshThreatIntel,
   rejectRemediationPlan,
   RemediationPlan,
   reportUrl,
+  runWebsiteCtWatch,
   scanDevicePorts,
   scanWebsite,
   scanWebsiteWebshells,
   SecurityAlert,
+  securityBadgeUrl,
   sendWeeklyDigest,
   setAutostart,
   setSessionToken,
@@ -306,6 +314,17 @@ export default function App() {
   const [techCves, setTechCves] = useState<TechCveReport | null>(null);
   const [brandLoading, setBrandLoading] = useState(false);
 
+  const [chatQuestion, setChatQuestion] = useState("");
+  const [chatHistory, setChatHistory] = useState<
+    Array<{ q: string; a: string; source: string }>
+  >([]);
+  const [chatLoading, setChatLoading] = useState(false);
+  const [breachEmail, setBreachEmail] = useState("");
+  const [breachHistory, setBreachHistory] = useState<BreachCheckEntry[]>([]);
+  const [breachLoading, setBreachLoading] = useState(false);
+  const [ctWatch, setCtWatch] = useState<CtWatchResult | null>(null);
+  const [ctWatchLoading, setCtWatchLoading] = useState(false);
+
   const mobileMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const historyCloseBtnRef = useRef<HTMLButtonElement | null>(null);
 
@@ -418,7 +437,7 @@ export default function App() {
         setIncidents(await getIncidents());
       }
       if (view === "defense") {
-        const [m, c, can, hp, ev, dns, usb, pr] = await Promise.all([
+        const [m, c, can, hp, ev, dns, usb, pr, bh] = await Promise.all([
           getMitreMatrix(),
           getComplianceScorecard(),
           checkCanary(),
@@ -427,6 +446,7 @@ export default function App() {
           getDnsCache(),
           getUsbDevices(),
           getSuspiciousProcesses(),
+          getBreachHistory(),
         ]);
         setMitre(m);
         setCompliance(c);
@@ -436,6 +456,7 @@ export default function App() {
         setDnsCache(dns);
         setUsbGuard(usb);
         setSuspProcs(pr);
+        setBreachHistory(bh);
       }
       if (view === "settings") {
         const [auto, userRows, logs] = await Promise.all([
@@ -1266,6 +1287,92 @@ export default function App() {
                   </ul>
                 </div>
               )}
+            </div>
+          )}
+        </section>
+
+        <section className="panel" aria-labelledby="ai-chat-heading">
+          <div className="panel-head">
+            <div>
+              <h2 id="ai-chat-heading">Analis Keamanan (Tanya Data SOC)</h2>
+              <span className="panel-sub">
+                Menjawab berdasarkan data nyata perangkat, website, temuan, dan alert di database Anda
+              </span>
+            </div>
+          </div>
+          <div className="record-actions">
+            {[
+              "Kenapa skor website saya masih rendah?",
+              "Perangkat mana yang paling berisiko?",
+              "Buatkan draf laporan untuk tim developer",
+            ].map((prompt) => (
+              <button
+                key={prompt}
+                type="button"
+                className="btn"
+                disabled={chatLoading}
+                onClick={async () => {
+                  setChatLoading(true);
+                  setError("");
+                  try {
+                    const res = await askAiAnalyst(prompt);
+                    setChatHistory((prev) => [{ q: prompt, a: res.answer, source: res.source }, ...prev].slice(0, 10));
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : "Gagal memproses pertanyaan.");
+                  } finally {
+                    setChatLoading(false);
+                  }
+                }}
+              >
+                {prompt}
+              </button>
+            ))}
+          </div>
+          <form
+            className="toolbar"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const q = chatQuestion.trim();
+              if (q.length < 2) return;
+              setChatLoading(true);
+              setError("");
+              try {
+                const res = await askAiAnalyst(q);
+                setChatHistory((prev) => [{ q, a: res.answer, source: res.source }, ...prev].slice(0, 10));
+                setChatQuestion("");
+              } catch (err) {
+                setError(err instanceof Error ? err.message : "Gagal memproses pertanyaan.");
+              } finally {
+                setChatLoading(false);
+              }
+            }}
+          >
+            <div className="field">
+              <label htmlFor="soc-chat-input">Ajukan pertanyaan keamanan</label>
+              <input
+                id="soc-chat-input"
+                value={chatQuestion}
+                onChange={(e) => setChatQuestion(e.target.value)}
+                placeholder="Contoh: Apa 3 risiko utama yang harus dibereskan hari ini?"
+                minLength={2}
+                required
+              />
+            </div>
+            <button type="submit" className="btn btn-primary" disabled={chatLoading}>
+              {chatLoading ? "Menganalisis..." : "Tanya Analis"}
+            </button>
+          </form>
+          {chatHistory.length > 0 && (
+            <div className="record-list">
+              {chatHistory.map((item, idx) => (
+                <div className="explain-box" key={idx}>
+                  <div className="record-top">
+                    <strong>Anda: {item.q}</strong>
+                    <span className="tag">{item.source === "llm" ? "LLM" : "ANALIS LOKAL"}</span>
+                  </div>
+                  <p style={{ margin: 0, whiteSpace: "pre-line" }}>{item.a}</p>
+                </div>
+              ))}
             </div>
           )}
         </section>
@@ -2753,15 +2860,97 @@ export default function App() {
 
               <section className="panel" aria-labelledby="subdomains-heading">
                 <div className="panel-head">
-                  <h2 id="subdomains-heading">Subdomain Publik ({selectedSite.domain})</h2>
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={subdomainsLoading}
-                    onClick={() => void handleDiscoverSubdomains(selectedSite.id)}
-                  >
-                    {subdomainsLoading ? "Mencari..." : "Cari via crt.sh"}
-                  </button>
+                  <h2 id="subdomains-heading">Subdomain Publik &amp; CT Watch ({selectedSite.domain})</h2>
+                  <div className="record-actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={ctWatchLoading}
+                      onClick={async () => {
+                        setCtWatchLoading(true);
+                        setError("");
+                        try {
+                          const res = await runWebsiteCtWatch(selectedSite.id);
+                          setCtWatch(res);
+                          setNotice(
+                            res.baseline_initialized
+                              ? `Baseline CT Watch dibuat (${res.total_subdomains} subdomain). Sertifikat baru di masa depan akan memicu alert High.`
+                              : res.new_subdomains.length > 0
+                              ? `CT Watch: ditemukan ${res.new_subdomains.length} sertifikat/subdomain baru!`
+                              : `CT Watch: aman, tidak ada subdomain baru dari ${res.total_subdomains} tercatat.`
+                          );
+                          await loadAll(false);
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : "Gagal menjalankan CT Watch.");
+                        } finally {
+                          setCtWatchLoading(false);
+                        }
+                      }}
+                    >
+                      {ctWatchLoading ? "Memeriksa CT..." : "Pantau Sertifikat Baru (CT Watch)"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={subdomainsLoading}
+                      onClick={() => void handleDiscoverSubdomains(selectedSite.id)}
+                    >
+                      {subdomainsLoading ? "Mencari..." : "Cari via crt.sh"}
+                    </button>
+                  </div>
+                </div>
+                {ctWatch && ctWatch.domain === selectedSite.domain && (
+                  <div className="explain-box">
+                    <strong>
+                      Status CT Watch: {ctWatch.total_subdomains} subdomain terpantau,{" "}
+                      {ctWatch.new_subdomains.length} baru
+                    </strong>
+                    {ctWatch.new_subdomains.length > 0 && (
+                      <p className="mono" style={{ margin: 0 }}>
+                        Baru: {ctWatch.new_subdomains.join(", ")}
+                      </p>
+                    )}
+                  </div>
+                )}
+                <div className="setting-row">
+                  <div className="setting-info">
+                    <strong>Security Trust Badge (SVG Publik)</strong>
+                    <img
+                      src={securityBadgeUrl(selectedSite.domain)}
+                      alt={`Security badge untuk ${selectedSite.domain}`}
+                      height={24}
+                      style={{ marginTop: "6px", maxWidth: "100%" }}
+                    />
+                  </div>
+                  <div className="record-actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={async () => {
+                        const origin = typeof window !== "undefined" ? window.location.origin : "";
+                        const fullBadge = securityBadgeUrl(selectedSite.domain).startsWith("http")
+                          ? securityBadgeUrl(selectedSite.domain)
+                          : `${origin}${securityBadgeUrl(selectedSite.domain)}`;
+                        const embed = `<img src="${fullBadge}" alt="Security Status ${selectedSite.domain}" />`;
+                        try {
+                          await navigator.clipboard.writeText(embed);
+                          setNotice("Kode HTML embed SVG Trust Badge disalin ke clipboard.");
+                        } catch {
+                          setError("Gagal menyalin embed badge.");
+                        }
+                      }}
+                    >
+                      Salin Embed Badge
+                    </button>
+                    <a
+                      className="btn"
+                      href={publicStatusUrl(selectedSite.domain)}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      Status JSON
+                    </a>
+                  </div>
                 </div>
                 {!subdomains ? (
                   <div className="state-box">
@@ -3406,6 +3595,91 @@ export default function App() {
             )}
           </section>
         </div>
+
+        <section className="panel" aria-labelledby="breach-heading">
+          <div className="panel-head">
+            <div>
+              <h2 id="breach-heading">Email &amp; Data Breach Monitor (XposedOrNot)</h2>
+              <span className="panel-sub">
+                Periksa apakah email admin/bisnis Anda pernah bocor di insiden kebocoran data publik
+              </span>
+            </div>
+          </div>
+          <form
+            className="toolbar"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!breachEmail.trim()) return;
+              setBreachLoading(true);
+              setError("");
+              try {
+                const res = await checkEmailBreach(breachEmail.trim());
+                setBreachEmail("");
+                setBreachHistory(await getBreachHistory());
+                setNotice(
+                  res.status === "BREACHED"
+                    ? `PERINGATAN: ${res.email} ditemukan pada ${res.breach_count} kebocoran data!`
+                    : res.status === "CLEAN"
+                    ? `${res.email} tidak ditemukan pada daftar kebocoran data publik.`
+                    : res.error || "Gagal memeriksa kebocoran data."
+                );
+                await loadAll(false);
+              } catch (err) {
+                setError(err instanceof Error ? err.message : "Gagal memeriksa email breach.");
+              } finally {
+                setBreachLoading(false);
+              }
+            }}
+          >
+            <div className="field">
+              <label htmlFor="breach-email">Alamat email bisnis atau admin</label>
+              <input
+                id="breach-email"
+                type="email"
+                value={breachEmail}
+                onChange={(e) => setBreachEmail(e.target.value)}
+                placeholder="admin@jakartafotocopy.com"
+                required
+              />
+            </div>
+            <button type="submit" className="btn btn-primary" disabled={breachLoading}>
+              {breachLoading ? "Memeriksa..." : "Cek Kebocoran Data"}
+            </button>
+          </form>
+          {breachHistory.length === 0 ? (
+            <div className="state-box">
+              <p>Belum ada email yang diperiksa. Masukkan email di atas untuk mengecek riwayat kebocoran data.</p>
+            </div>
+          ) : (
+            <div className="record-list">
+              {breachHistory.map((item) => (
+                <article className="record-card" key={item.email}>
+                  <div className="record-top">
+                    <span className="record-title mono">{item.email}</span>
+                    <span
+                      className={
+                        item.status === "CLEAN"
+                          ? "tag tag-good"
+                          : item.status === "BREACHED"
+                          ? "tag tag-high"
+                          : "tag tag-warn"
+                      }
+                    >
+                      {item.status === "BREACHED"
+                        ? `BOCOR (${item.breach_count})`
+                        : item.status}
+                    </span>
+                  </div>
+                  {item.breaches.length > 0 && (
+                    <p style={{ margin: 0, fontSize: "0.85rem", color: "var(--high)" }}>
+                      Sumber kebocoran: {item.breaches.slice(0, 10).join(", ")}
+                    </p>
+                  )}
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
       </>
     );
   }

@@ -281,6 +281,14 @@ def init_db() -> None:
                 manufacturer TEXT,
                 trusted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS breach_checks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT UNIQUE NOT NULL,
+                status TEXT NOT NULL DEFAULT 'CLEAN',
+                breach_count INTEGER DEFAULT 0,
+                breaches_json TEXT DEFAULT '[]',
+                checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             """
         )
         connection.execute("DROP TABLE IF EXISTS arp_observations")

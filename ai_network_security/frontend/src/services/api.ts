@@ -329,6 +329,23 @@ export interface TechCveReport {
   }>;
 }
 
+export interface BreachCheckEntry {
+  id?: number;
+  email: string;
+  status: "CLEAN" | "BREACHED" | "ERROR";
+  breach_count: number;
+  breaches: string[];
+  checked_at?: string;
+  error?: string | null;
+}
+
+export interface CtWatchResult {
+  domain: string;
+  total_subdomains: number;
+  new_subdomains: string[];
+  baseline_initialized: boolean;
+}
+
 export interface Device {
   id: number;
   ip: string | null;
@@ -612,6 +629,14 @@ export function siemReportUrl(format: "sarif" | "cef"): string {
   return `${API_BASE}/api/reports/siem.${format}${authQuerySuffix("?")}`;
 }
 
+export function securityBadgeUrl(domain: string): string {
+  return `${API_BASE}/api/badge/${encodeURIComponent(domain)}.svg`;
+}
+
+export function publicStatusUrl(domain: string): string {
+  return `${API_BASE}/api/status/${encodeURIComponent(domain)}`;
+}
+
 export const sendWeeklyDigest = () =>
   request<{ ok: boolean; telegram: boolean | null; webhook: boolean | null; digest: string }>(
     "/api/reports/send-digest",
@@ -846,3 +871,18 @@ export const getSuspiciousProcesses = () => request<SuspiciousProcessReport>("/a
 export const getWebsiteDiff = (id: number) => request<WebsiteDiffReport>(`/api/websites/${id}/diff`);
 export const getWebsiteTyposquat = (id: number) => request<TyposquatReport>(`/api/websites/${id}/typosquat`);
 export const getWebsiteCves = (id: number) => request<TechCveReport>(`/api/websites/${id}/cves`);
+export const runWebsiteCtWatch = (id: number) =>
+  request<CtWatchResult>(`/api/websites/${id}/ct-watch`, { method: "POST" });
+
+export const askAiAnalyst = (question: string) =>
+  request<{ answer: string; source: "llm" | "rule-engine" }>("/api/ai/chat", {
+    method: "POST",
+    body: JSON.stringify({ question }),
+  });
+
+export const getBreachHistory = () => request<BreachCheckEntry[]>("/api/breach/history");
+export const checkEmailBreach = (email: string) =>
+  request<BreachCheckEntry>("/api/breach/check", {
+    method: "POST",
+    body: JSON.stringify({ email }),
+  });

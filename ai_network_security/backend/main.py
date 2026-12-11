@@ -1,4 +1,5 @@
 import csv
+import html
 import io
 import ipaddress
 import json
@@ -37,7 +38,9 @@ from backend.active_defense import (
     check_canary_files, deploy_canary_files, honeypot, hunt_suspicious_processes,
     hunt_windows_events, inspect_dns_cache, list_usb_devices,
 )
-from backend.ai_assistant import analyze_security_posture, draft_remediation, explain_alert
+from backend.ai_assistant import (
+    analyze_security_posture, chat_security_analyst, draft_remediation, explain_alert,
+)
 from backend.alerts import raise_alert
 from backend.anomaly_engine import detect_network_anomalies
 from backend.auth import (
@@ -62,6 +65,7 @@ from backend.soar_mitre import build_mitre_matrix, compute_compliance_scorecard,
 from backend.telegram_bot import start_telegram_bot_thread
 from backend.threat_intel import check_ip_threat, get_threat_intel_status, refresh_threat_feeds
 from scanners.advanced_web import check_typosquatting, compute_website_diff, detect_tech_and_cves
+from scanners.breach_scanner import check_email_breaches
 from scanners.change_detector import compare_baseline
 from scanners.domain_intel import discover_subdomains
 from scanners.integrity_scanner import scan_remote_webshells
@@ -2343,6 +2347,118 @@ def api_website_cves(website_id: int):
     return detect_tech_and_cves(row["domain"], html=html, server_header=server_hdr)
 
 
+class AiChatIn(BaseModel):
+    question: str = Field(min_length=2, max_length=1000)
+
+
+class BreachCheckIn(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+
+
+@api.post("/ai/chat")
+def ai_analyst_chat(payload: AiChatIn):
+    ov = overview()
+    with get_connection() as connection:
+        devices = [_hydrate_device(r) for r in connection.execute("SELECT * FROM devices").fetchall()]
+        websites = [dict(r) for r in connection.execute("SELECT * FROM websites").fetchall()]
+        findings = [dict(r) for r in connection.execute("SELECT * FROM website_findings").fetchall()]
+        alerts = [dict(r) for r in connection.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT 100").fetchall()]
+        llm_cfg = _llm_config(connection)
+    return chat_security_analyst(
+        payload.question,
+        overview=ov,
+        devices=devices,
+        websites=websites,
+        findings=findings,
+        alerts=alerts,
+        llm_cfg=llm_cfg,
+    )
+
+
+@api.get("/breach/history")
+def list_breach_checks():
+    with get_connection() as connection:
+        rows = connection.execute("SELECT * FROM breach_checks ORDER BY id DESC LIMIT 50").fetchall()
+    result = []
+    for r in rows:
+        item = dict(r)
+        try:
+            item["breaches"] = json.loads(item.pop("breaches_json") or "[]")
+        except json.JSONDecodeError:
+            item["breaches"] = []
+        result.append(item)
+    return result
+
+
+@api.post("/breach/check")
+def run_breach_check(payload: BreachCheckIn):
+    try:
+        res = check_email_breaches(payload.email)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    with get_connection() as connection:
+        connection.execute(
+            """INSERT INTO breach_checks(email,status,breach_count,breaches_json,checked_at)
+               VALUES(?,?,?,?,CURRENT_TIMESTAMP)
+               ON CONFLICT(email) DO UPDATE SET
+                 status=excluded.status,
+                 breach_count=excluded.breach_count,
+                 breaches_json=excluded.breaches_json,
+                 checked_at=CURRENT_TIMESTAMP""",
+            (res["email"], res["status"], res["breach_count"], json.dumps(res["breaches"])),
+        )
+        if res["status"] == "BREACHED":
+            raise_alert(
+                connection,
+                "BREACH",
+                "High",
+                f"Email terdeteksi dalam kebocoran data: {res['email']}",
+                f"Ditemukan {res['breach_count']} insiden kebocoran ({', '.join(res['breaches'][:5])}). "
+                "Segera ganti password akun terkait dan aktifkan 2FA.",
+                dedup_key=f"breach:{res['email']}:{res['breach_count']}",
+            )
+    return res
+
+
+@api.post("/websites/{website_id}/ct-watch")
+def website_ct_watch(website_id: int):
+    with get_connection() as connection:
+        row = connection.execute("SELECT domain FROM websites WHERE id=?", (website_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Website not found")
+        domain = row["domain"]
+        key = f"website_ct_baseline_{website_id}"
+        prev_row = connection.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+
+    current = discover_subdomains(domain)
+    prev_set = set(json.loads(prev_row["value"])) if prev_row else None
+    new_subs = sorted(set(current) - prev_set) if prev_set is not None else []
+
+    with get_connection() as connection:
+        connection.execute(
+            "INSERT INTO settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, json.dumps(current)),
+        )
+        if new_subs:
+            raise_alert(
+                connection,
+                "WEBSITE",
+                "High",
+                "New certificate/subdomain detected (CT Watch)",
+                f"Sertifikat/subdomain baru muncul untuk {domain}: {', '.join(new_subs[:6])}. "
+                "Verifikasi apakah ini penerbitan resmi Anda.",
+                dedup_key=f"ct-watch:{website_id}:{','.join(new_subs[:3])}",
+            )
+    return {
+        "domain": domain,
+        "total_subdomains": len(current),
+        "new_subdomains": new_subs,
+        "baseline_initialized": prev_set is None,
+    }
+
+
 @api.get("/reports/siem.sarif")
 def export_siem_sarif():
     with get_connection() as connection:
@@ -2393,6 +2509,86 @@ def export_siem_cef():
         media_type="text/plain; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="ai-network-security.cef"'},
     )
+
+
+@app.get("/api/badge/{domain}.svg")
+def public_security_badge(domain: str):
+    clean = domain.lower().strip()
+    with get_connection() as connection:
+        row = connection.execute("SELECT * FROM websites WHERE domain=?", (clean,)).fetchone()
+    if not row:
+        label = html.escape(clean)
+        status_text = "NOT MONITORED"
+        color = "#47586e"
+    else:
+        label = html.escape(row["domain"])
+        score = row["security_score"]
+        grade = row["ssl_grade"] or row["ssl_status"] or "-"
+        if row["status"] != "ONLINE":
+            status_text = "DOWN"
+            color = "#a61b2b"
+        else:
+            status_text = f"SCORE {score if score is not None else '-'}/100 | TLS {grade}"
+            color = "#0f6e66" if (score or 0) >= 80 else ("#8a4b08" if (score or 0) >= 50 else "#a61b2b")
+
+    left_w = max(92, len(label) * 7 + 18)
+    right_w = max(118, len(status_text) * 7 + 18)
+    total_w = left_w + right_w
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w}" height="24" role="img" aria-label="{label}: {status_text}">'
+        f'<rect width="{left_w}" height="24" fill="#111b27" rx="4"/>'
+        f'<rect x="{left_w}" width="{right_w}" height="24" fill="{color}" rx="4"/>'
+        f'<rect x="{left_w}" width="4" height="24" fill="{color}"/>'
+        f'<g fill="#ffffff" font-family="Segoe UI,system-ui,sans-serif" font-size="11" font-weight="600">'
+        f'<text x="{left_w / 2:.1f}" y="16" text-anchor="middle">{label}</text>'
+        f'<text x="{left_w + right_w / 2:.1f}" y="16" text-anchor="middle">{html.escape(status_text)}</text>'
+        f'</g></svg>'
+    )
+    return Response(content=svg, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=300"})
+
+
+@app.get("/api/status/{domain}")
+def public_website_status(domain: str):
+    clean = domain.lower().strip()
+    with get_connection() as connection:
+        row = connection.execute("SELECT * FROM websites WHERE domain=?", (clean,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Domain is not monitored")
+        hist = connection.execute(
+            "SELECT status FROM website_scan_history WHERE website_id=? ORDER BY id DESC LIMIT 30",
+            (row["id"],),
+        ).fetchall()
+    uptime = round((sum(1 for h in hist if h["status"] == "ONLINE") / len(hist)) * 100, 1) if hist else None
+    return {
+        "domain": row["domain"],
+        "status": row["status"],
+        "ssl_status": row["ssl_status"],
+        "ssl_grade": row["ssl_grade"],
+        "tls_version": row["tls_version"],
+        "security_score": row["security_score"],
+        "response_time_ms": row["response_time_ms"],
+        "uptime_percent": uptime,
+        "last_scan": row["last_scan"],
+    }
+
+
+@app.api_route("/api/cron/scan-websites", methods=["GET", "POST"])
+def cron_scan_websites(authorization: str | None = Header(default=None)):
+    cron_secret = os.getenv("CRON_SECRET")
+    if cron_secret and authorization != f"Bearer {cron_secret}":
+        raise HTTPException(401, "Invalid cron authorization")
+    with get_connection() as connection:
+        active = connection.execute(
+            "SELECT id, domain FROM websites WHERE monitoring_status='ACTIVE' ORDER BY id"
+        ).fetchall()
+    scanned = []
+    for row in active:
+        try:
+            res = scan_registered_website(row["id"])
+            scanned.append({"domain": row["domain"], "status": res["status"], "score": res["security_score"]})
+        except Exception as exc:
+            scanned.append({"domain": row["domain"], "status": "ERROR", "error": str(exc)})
+    return {"ok": True, "scanned_count": len(scanned), "results": scanned}
 
 
 app.include_router(api)

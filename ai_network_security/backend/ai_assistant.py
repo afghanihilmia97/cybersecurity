@@ -346,3 +346,107 @@ def analyze_security_posture(
         "priorities": priorities,
         "source": source,
     }
+
+
+def chat_security_analyst(
+    question: str,
+    *,
+    overview: dict,
+    devices: list[dict],
+    websites: list[dict],
+    findings: list[dict],
+    alerts: list[dict],
+    llm_cfg: dict | None = None,
+) -> dict:
+    """Answer user security questions grounded strictly in live SQLite SOC data."""
+    q = question.strip()
+    lower = q.lower()
+
+    open_alerts = [a for a in alerts if a.get("acknowledged") == 0]
+    high_alerts = [a for a in open_alerts if a.get("severity") == "High"]
+    untrusted = [d for d in devices if not d.get("trusted")]
+    blocked = [d for d in devices if d.get("blocked")]
+    high_findings = [f for f in findings if f.get("severity") == "High"]
+    med_findings = [f for f in findings if f.get("severity") == "Medium"]
+
+    context_blob = (
+        f"Overview: {overview.get('online_devices', 0)}/{overview.get('total_devices', 0)} perangkat online, "
+        f"{len(untrusted)} belum dikenal, {len(blocked)} diblokir, "
+        f"{overview.get('websites_online', 0)}/{overview.get('total_websites', 0)} website online "
+        f"(skor rata-rata {overview.get('average_security_score') or '-'}/100), "
+        f"{len(open_alerts)} alert terbuka ({len(high_alerts)} High).\n"
+        f"Website: {[{'domain': w['domain'], 'status': w['status'], 'score': w.get('security_score'), 'vulns': w.get('vulnerability_count')} for w in websites[:10]]}\n"
+        f"Temuan utama: {[f['title'] + ' (' + f['severity'] + ')' for f in (high_findings + med_findings)[:10]]}\n"
+        f"Alert terbuka: {[a['title'] + ' (' + a['severity'] + ')' for a in open_alerts[:8]]}"
+    )
+
+    if llm_cfg:
+        llm_answer = _call_optional_llm(
+            f"Data SOC lokal nyata saat ini:\n{context_blob}\n\nPertanyaan pengguna: {q}\n"
+            "Jawab padat, akurat hanya berdasarkan data di atas dalam Bahasa Indonesia.",
+            api_url=llm_cfg.get("llm_api_url"),
+            api_key=llm_cfg.get("llm_api_key"),
+            model=llm_cfg.get("llm_model"),
+        )
+        if llm_answer:
+            return {"answer": llm_answer, "source": "llm"}
+
+    # Deterministic local analyst grounded in actual DB rows
+    if any(k in lower for k in ("developer", "email", "laporan", "tim", "kirim")):
+        top = (high_findings + med_findings)[:5]
+        bullets = "\n".join(
+            f"- [{f['severity']}] {f['title']}: {f['recommendation']}" for f in top
+        ) or "- Tidak ada temuan website terbuka saat ini."
+        answer = (
+            "Draf Ringkasan untuk Tim Developer:\n"
+            f"Saat ini terpantau {len(websites)} website (rata-rata skor "
+            f"{overview.get('average_security_score') or '-'}/100) dengan "
+            f"{len(high_findings)} temuan High dan {len(med_findings)} temuan Medium.\n"
+            f"Prioritas perbaikan:\n{bullets}\n"
+            "Gunakan fitur Perbaikan Otomatis (.htaccess / Nginx / WordPress Plugin) di dashboard untuk menutup header keamanan sekaligus."
+        )
+    elif any(k in lower for k in ("skor", "website", "web", "domain", "rendah", "turun")):
+        if not websites:
+            answer = "Belum ada website yang ditambahkan. Tambahkan domain di menu Website & Temuan lalu klik Pindai Sekarang."
+        else:
+            lowest = sorted(websites, key=lambda w: w.get("security_score") if w.get("security_score") is not None else 999)[0]
+            top_titles = [f["title"] for f in findings if f.get("website_id") == lowest["id"]][:5]
+            answer = (
+                f"Website dengan skor terendah saat ini adalah {lowest['domain']} "
+                f"(skor {lowest.get('security_score') if lowest.get('security_score') is not None else '-'}/100, "
+                f"{lowest.get('vulnerability_count', 0)} temuan).\n"
+                + (
+                    "Penyebab utamanya: " + ", ".join(top_titles) + ".\n"
+                    if top_titles
+                    else ""
+                )
+                + "Buka menu Website & Temuan lalu pakai panel Perbaikan Otomatis untuk memasang header & hardening sekaligus."
+            )
+    elif any(k in lower for k in ("perangkat", "wifi", "device", "asing", "berisiko", "port")):
+        risky_devs = [
+            d for d in devices
+            if any(p.get("risk") == "High" for p in (d.get("open_ports") or []))
+        ]
+        answer = (
+            f"Total {len(devices)} perangkat tercatat ({overview.get('online_devices', 0)} aktif), "
+            f"{len(untrusted)} belum dikenal, {len(blocked)} berstatus BLOCKED, dan "
+            f"{len(risky_devs)} memiliki port berisiko tinggi terbuka.\n"
+            + (
+                "Perangkat dengan port berisiko: "
+                + ", ".join(d.get("custom_name") or d.get("hostname") or d.get("ip") or d["mac"] for d in risky_devs[:5])
+                + "."
+                if risky_devs
+                else "Tinjau perangkat belum dikenal di tab Perangkat lalu tandai milik Anda sebagai Trusted."
+            )
+        )
+    else:
+        top_alert_titles = ", ".join(a["title"] for a in open_alerts[:4]) or "tidak ada"
+        answer = (
+            f"Ringkasan SOC saat ini: {overview.get('online_devices', 0)}/{overview.get('total_devices', 0)} perangkat aktif, "
+            f"{overview.get('websites_online', 0)}/{overview.get('total_websites', 0)} website online "
+            f"(skor rata-rata {overview.get('average_security_score') or '-'}/100), dan "
+            f"{len(open_alerts)} peringatan terbuka ({len(high_alerts)} High: {top_alert_titles}). "
+            "Anda bisa menanyakan detail tentang skor website, perangkat berisiko, atau meminta draf laporan untuk tim developer."
+        )
+
+    return {"answer": answer, "source": "rule-engine"}
